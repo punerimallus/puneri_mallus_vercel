@@ -97,3 +97,67 @@ describe('the seven-pass allowance after buying a group', () => {
     expect(previouslyBoughtFrom(everything)).toBe(7);
   });
 });
+
+
+describe('the agent desk is exempt from the personal cap', () => {
+  // A volunteer selling all afternoon looks exactly like one person cornering the show, because
+  // every pass they sell IS bought by their account. The cap exists to stop that; an agent sale
+  // has to be able to step past it, and nothing else should.
+  const base = {
+    categories,
+    isLoggedIn: true,
+    isMember: false,
+    memberDiscountPercent: 0,
+    pointsToRedeem: 0,
+    loyaltyBalance: 0,
+    previouslyBought: 0,
+  };
+
+  it('still refuses an ordinary buyer over the limit', () => {
+    expect(() => quoteEventCart({ ...base, cart: { [REG]: MAX_TICKETS_PER_ACCOUNT + 1 } } as never))
+      .toThrow(/Limit Exceeded/);
+  });
+
+  it('lets an agent sell more than one person may buy', () => {
+    const q = quoteEventCart({
+      ...base,
+      cart: { [REG]: MAX_TICKETS_PER_ACCOUNT + 5 },
+      maxSingle: 100_000,
+    } as never);
+    expect(q.total).toBe(1000 * (MAX_TICKETS_PER_ACCOUNT + 5));
+  });
+
+  it('ignores what the agent has already sold today', () => {
+    // previouslyBought is passed as 0 for an agent sale, so the eightieth pass of the evening
+    // prices the same as the first.
+    const q = quoteEventCart({
+      ...base, cart: { [REG]: 3 }, previouslyBought: 0, maxSingle: 100_000,
+    } as never);
+    expect(q.total).toBe(3000);
+  });
+
+  it('falls back to the normal cap when no override is given', () => {
+    // The default has to stay exactly as it was: every public sale goes through this path.
+    expect(() => quoteEventCart({ ...base, cart: { [REG]: 8 } } as never)).toThrow(/Limit Exceeded/);
+    expect(() => quoteEventCart({ ...base, cart: { [REG]: 8 }, maxSingle: undefined } as never))
+      .toThrow(/Limit Exceeded/);
+  });
+
+  it('ignores a nonsense override rather than letting it open or close the gate', () => {
+    // A zero or negative cap must not mean "nothing may be sold", and must not mean "anything
+    // may be": it means the field was not set, so the normal rule applies.
+    expect(() => quoteEventCart({ ...base, cart: { [REG]: 8 }, maxSingle: 0 } as never))
+      .toThrow(/Limit Exceeded/);
+    expect(() => quoteEventCart({ ...base, cart: { [REG]: 8 }, maxSingle: -5 } as never))
+      .toThrow(/Limit Exceeded/);
+    const fine = quoteEventCart({ ...base, cart: { [REG]: 2 }, maxSingle: 0 } as never);
+    expect(fine.total).toBe(2000);
+  });
+
+  it('cannot be used to oversell the room', () => {
+    // The exemption is about the PERSONAL cap only. Capacity is 200, and asking for more is
+    // still refused here as well as inside the reservation.
+    expect(() => quoteEventCart({ ...base, cart: { [REG]: 500 }, maxSingle: 100_000 } as never))
+      .toThrow();
+  });
+});

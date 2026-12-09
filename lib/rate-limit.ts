@@ -77,4 +77,24 @@ export const RATE_RULES = {
   scan: { windowMs: 60_000, max: 240 } satisfies RateRule,
   /** Reading your own bookings. */
   readTickets: { windowMs: 60_000, max: 60 } satisfies RateRule,
+  /**
+   * Following a business's referral QR (/r/<code>).
+   *
+   * Open to the internet and it writes to the database on every hit, so it needs a ceiling.
+   * Generous, because a genuine scanner may well land here several times — a camera app that
+   * opens the link twice, a back button, a group of friends on one shop's WiFi all sharing an
+   * IP. Twenty a minute stops a script inflating a shop's scan count without troubling anyone
+   * standing at a counter.
+   */
+  referralScan: { windowMs: 60_000, max: 20 } satisfies RateRule,
+
+  /**
+   * Asking who referred you (/api/referrals/attribution).
+   *
+   * Reachable without signing in, because a scanner who has not logged in still gets told which
+   * shop sent them. It only ever reads the caller's OWN cookie, so there is nothing here to
+   * enumerate — the ceiling is about database round trips, not secrecy. Higher than the scan
+   * limit because the booking page asks once per load and a browsing visitor reloads.
+   */
+  referralLookup: { windowMs: 60_000, max: 60 } satisfies RateRule,
 } as const;

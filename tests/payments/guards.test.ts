@@ -5,7 +5,10 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { checkSchema, resetSchemaCache, REQUIRED_MARKER } from '@/lib/payments/schema-check';
 import { RATE_RULES, rateLimit, rateKey, resetRateLimits } from '@/lib/rate-limit';
 import { signTicket, unsignedPassesAllowed, verifyTicketSignature } from '@/lib/payments/ticket-signature';
-import { canScanEvent, gateIdentifier, gateIdentifierLabel, resolveGateActor, StaffDb } from '@/lib/payments/staff';
+import {
+  canScanEvent, canSellEvent, gateIdentifier, gateIdentifierLabel,
+  resolveAgentActor, resolveGateActor, StaffDb,
+} from '@/lib/payments/staff';
 import { translateInventoryError, reservationMessage, reserveInventory, ticketNumberValue } from '@/lib/payments/inventory';
 import { PointsUnavailableError, ReservationLostError, SoldOutError, TicketLimitError } from '@/lib/payments/types';
 
@@ -312,5 +315,85 @@ describe('a reservation that did not fully succeed never reaches payment', () =>
       ...req, items: [{ categoryId: 'cat_a', qty: 1 }, { categoryId: 'cat_b', qty: 0 }],
     });
     expect(out).toHaveLength(1);
+  });
+});
+
+
+describe('who may sell at the agent desk', () => {
+  const db = (rows: { email: string; role: string; event_id: string | null; active: boolean }[]) =>
+    ({ from: () => ({ select: () => ({ ilike: async () => ({ data: rows, error: null }) }) }) }) as unknown as StaffDb;
+
+  const broken = () =>
+    ({ from: () => ({ select: () => ({ ilike: async () => ({ data: null, error: { message: 'down' } }) }) }) }) as unknown as StaffDb;
+
+  const agent = (over: Partial<{ email: string; role: string; event_id: string | null; active: boolean }> = {}) =>
+    ({ email: 'ravi@x.com', role: 'AGENT', event_id: null, active: true, ...over });
+
+  it('an admin may sell for any event', async () => {
+    const actor = await resolveAgentActor(db([]), { id: 'u', email: 'a@x.com' }, true);
+    expect(actor).toMatchObject({ role: 'ADMIN', eventId: null });
+    expect(canSellEvent(actor!, 'anything')).toBe(true);
+  });
+
+  it('an agent on the list may sell', async () => {
+    const actor = await resolveAgentActor(db([agent()]), { id: 'u', email: 'RAVI@x.com' }, false);
+    expect(actor).toMatchObject({ role: 'AGENT', eventId: null });
+    expect(canSellEvent(actor!, 'ev1')).toBe(true);
+  });
+
+  it('A SCANNER MAY NOT SELL', async () => {
+    // The whole reason the two roles are separate rows. Being trusted to admit people at a door
+    // is not being trusted to take cash, and nobody should acquire the second by being given the
+    // first.
+    expect(await resolveAgentActor(db([agent({ role: 'SCANNER' })]), { id: 'u', email: 'ravi@x.com' }, false))
+      .toBeNull();
+  });
+
+  it('AN AGENT MAY NOT SCAN', async () => {
+    // And the same in reverse: an agent is not on the door.
+    expect(await resolveGateActor(db([agent()]), { id: 'u', email: 'ravi@x.com' }, false)).toBeNull();
+  });
+
+  it('a switched-off agent may not sell', async () => {
+    expect(await resolveAgentActor(db([agent({ active: false })]), { id: 'u', email: 'ravi@x.com' }, false))
+      .toBeNull();
+  });
+
+  it('nobody signed in is nobody', async () => {
+    expect(await resolveAgentActor(db([agent()]), null, false)).toBeNull();
+  });
+
+  it('never falls open when the lookup fails', async () => {
+    // If we cannot tell whether somebody may take money, they may not.
+    expect(await resolveAgentActor(broken(), { id: 'u', email: 'ravi@x.com' }, false)).toBeNull();
+  });
+
+  it('keeps an event-scoped agent to their own event', async () => {
+    const actor = await resolveAgentActor(db([agent({ event_id: 'ev1' })]), { id: 'u', email: 'ravi@x.com' }, false);
+    expect(actor).toMatchObject({ role: 'AGENT', eventId: 'ev1' });
+    expect(canSellEvent(actor!, 'ev1')).toBe(true);
+    // The check the order route makes with the event id of the order actually being created, so
+    // editing the request body gets a 403 rather than a sale.
+    expect(canSellEvent(actor!, 'ev2')).toBe(false);
+    expect(canSellEvent(actor!, null)).toBe(false);
+  });
+
+  it('lets a global row beat an event-scoped one', async () => {
+    const actor = await resolveAgentActor(
+      db([agent({ event_id: 'ev1' }), agent({ event_id: null })]),
+      { id: 'u', email: 'ravi@x.com' },
+      false,
+    );
+    expect(actor!.eventId).toBeNull();
+    expect(canSellEvent(actor!, 'ev9')).toBe(true);
+  });
+
+  it('lets one person hold both jobs', async () => {
+    // A small event is one volunteer doing both. Two rows, and each resolver sees only its own.
+    const rows = [agent({ role: 'SCANNER' }), agent({ role: 'AGENT' })];
+    const gate = await resolveGateActor(db(rows), { id: 'u', email: 'ravi@x.com' }, false);
+    const desk = await resolveAgentActor(db(rows), { id: 'u', email: 'ravi@x.com' }, false);
+    expect(gate).toMatchObject({ role: 'SCANNER' });
+    expect(desk).toMatchObject({ role: 'AGENT' });
   });
 });

@@ -10,7 +10,8 @@ import {
   Ticket,
   Mail,
   UserCheck,
-  ScanLine
+  ScanLine,
+  QrCode
 } from 'lucide-react';
 import Link from 'next/link';
 import AddAdminCard from '@/components/admin/AddAdminCard';
@@ -106,6 +107,14 @@ export default function AdminPortal() {
       link: "/admin/boxoffice",
       status: "Live",
       color: "from-green-400/20"
+    },
+    {
+      title: "Referral QR Codes",
+      desc: "Give a business a QR for an event and track what it sold, so you can pay them their cut.",
+      icon: <QrCode className="text-amber-400" size={32} />,
+      link: "/admin/referrals",
+      status: "New",
+      color: "from-amber-400/20"
     },
     {
       title: "Gate Volunteers",

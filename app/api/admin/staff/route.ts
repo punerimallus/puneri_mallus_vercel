@@ -2,16 +2,23 @@ import { NextResponse } from 'next/server';
 import { checkAdminAccess, requireAdmin } from '@/lib/admin';
 import { supabaseAdmin } from '@/lib/payments/server';
 import { asMarkerDb, checkSchema } from '@/lib/payments/schema-check';
-import { gateIdentifier } from '@/lib/payments/staff';
+import { gateIdentifier, type StaffRole } from '@/lib/payments/staff';
 
 export const dynamic = 'force-dynamic';
 
 
 /**
- * The gate list: volunteers an admin trusts to scan passes, and nothing else.
+ * The volunteer list, in two halves.
+ *
+ *   SCANNER  may admit people on a valid pass at the door, and nothing else
+ *   AGENT    may sell a pass to somebody in front of them, paying for it themselves
  *
  * Only admins can read or change it. A volunteer is identified by the email they sign in with;
- * `event_id` null lets them scan any event, a value ties them to one.
+ * `event_id` null covers any event, a value ties them to one.
+ *
+ * The two roles are separate ROWS, not a ranking. Somebody doing both jobs at a small event is
+ * listed twice, and removing them from the door does not stop them selling. Nobody acquires the
+ * ability to take money by being put on the door list.
  */
 export async function GET() {
   const denied = await requireAdmin();
@@ -45,6 +52,10 @@ export async function POST(req: Request) {
   const eventId = body.eventId ? String(body.eventId) : null;
   const note = body.note ? String(body.note).slice(0, 200) : null;
 
+  // Defaults to SCANNER so a caller from before agents existed still adds a gate volunteer.
+  const role: StaffRole = body.role === 'AGENT' ? 'AGENT' : 'SCANNER';
+  const listName = role === 'AGENT' ? 'agent list' : 'gate list';
+
   // Accepts a phone number or an email. A phone becomes the `<phone>@punerimallus.com` address
   // the account actually has, because that is what members who sign in by phone are known by.
   const email = gateIdentifier(String(body.email || ''));
@@ -67,26 +78,32 @@ export async function POST(req: Request) {
     return NextResponse.json({ error: 'Could not add them to the gate list.' }, { status: 500 });
   }
 
-  // One row per person per scope: a global row and an event-scoped row are different entries.
-  const existing = (sameEmail || []).find((r) => (r.event_id ?? null) === eventId);
+  // One row per person per scope PER ROLE: a global row, an event-scoped row and the same
+  // person's agent row are three different entries.
+  //
+  // Matching on the role matters. Without it, adding an existing gate volunteer as an agent would
+  // find their SCANNER row and rewrite its role — silently taking them off the door in order to
+  // put them on a desk.
+  const existing = (sameEmail || []).find((r) => (r.event_id ?? null) === eventId && r.role === role);
 
   if (existing) {
+    // `role` is not in the patch: it is what we matched on, so there is nothing to change.
     const { data, error } = await db
       .from('event_staff')
-      .update({ role: 'SCANNER', active: true, note })
+      .update({ active: true, note })
       .eq('id', existing.id)
       .select(COLS)
       .maybeSingle();
     if (error) {
       console.error('STAFF_REACTIVATE_ERROR:', error.message);
-      return NextResponse.json({ error: 'Could not add them to the gate list.' }, { status: 500 });
+      return NextResponse.json({ error: `Could not add them to the ${listName}.` }, { status: 500 });
     }
     return NextResponse.json({ staff: data, alreadyListed: true });
   }
 
   const { data, error } = await db
     .from('event_staff')
-    .insert({ email, role: 'SCANNER', event_id: eventId, active: true, note, added_by: user.email ?? null })
+    .insert({ email, role, event_id: eventId, active: true, note, added_by: user.email ?? null })
     .select(COLS)
     .maybeSingle();
 
@@ -94,11 +111,11 @@ export async function POST(req: Request) {
     // Two admins adding the same person at the same moment: the index caught the loser.
     if (error.code === '23505') {
       const { data: raced } = await db.from('event_staff').select(COLS).ilike('email', email);
-      const row = (raced || []).find((r) => (r.event_id ?? null) === eventId);
+      const row = (raced || []).find((r) => (r.event_id ?? null) === eventId && r.role === role);
       if (row) return NextResponse.json({ staff: row, alreadyListed: true });
     }
     console.error('STAFF_ADD_ERROR:', error.message);
-    return NextResponse.json({ error: 'Could not add them to the gate list.' }, { status: 500 });
+    return NextResponse.json({ error: `Could not add them to the ${listName}.` }, { status: 500 });
   }
 
   return NextResponse.json({ staff: data });

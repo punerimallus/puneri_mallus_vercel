@@ -12,6 +12,17 @@ export async function proxy(request: NextRequest) {
     return NextResponse.redirect(gate)
   }
 
+  // The selling desk, for the same reason and with the same trap. /admin/* is the admin-only
+  // layout, which redirects anyone who is not a full admin straight to the home page — so a
+  // volunteer told to open /admin/agent would simply bounce off the front page with nothing
+  // explaining why. The desk really lives at /agent; this makes the obvious guess work too,
+  // rather than making volunteers at a counter learn which of two URLs is the real one.
+  if (request.nextUrl.pathname === '/admin/agent' || request.nextUrl.pathname.startsWith('/admin/agent/')) {
+    const desk = request.nextUrl.clone()
+    desk.pathname = '/agent'
+    return NextResponse.redirect(desk)
+  }
+
   let supabaseResponse = NextResponse.next({
     request,
   })
@@ -80,6 +91,13 @@ export async function proxy(request: NextRequest) {
       // credentials: the webhook checks X-Razorpay-Signature, reconcile checks CRON_SECRET or admin.
       { path: '/api/razorpay/webhook', methods: ['POST'] },
       { path: '/api/razorpay/reconcile', methods: ['GET'] },
+
+      // 🏷️ "Which shop referred me?" Answered only from the caller's OWN HttpOnly referral
+      // cookie, so a guest who scanned a QR at a counter can be shown whose poster it was
+      // before they have signed in. It takes no code and cannot be asked about anyone else,
+      // which is what keeps our partner list off the public internet. POST (marking the
+      // greeting as seen) is NOT public: it writes to a signed-in person's own claim row.
+      { path: '/api/referrals/attribution', methods: ['GET'] },
 
       // 📧 Unsubscribe links in bulk emails. Recipients are not logged in; the link carries a signed token.
       { path: '/api/email/unsubscribe', methods: ['GET', 'POST'] },

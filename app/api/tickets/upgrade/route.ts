@@ -294,7 +294,7 @@ export async function POST(req: Request) {
     // the ordering that read could pick the first upgrade's own row and inherit its details.
     const { data: originalOrder } = await db
       .from('payment_orders')
-      .select('event_snapshot, receipt_email, is_member_at_order, whatsapp_opt_in, whatsapp_to')
+      .select('event_snapshot, receipt_email, is_member_at_order, whatsapp_opt_in, whatsapp_to, agent_email, attendee_name, attendee_phone')
       .eq('booking_id', bookingId)
       .order('created_at', { ascending: true })
       .limit(1)
@@ -305,6 +305,9 @@ export async function POST(req: Request) {
       is_member_at_order?: boolean;
       whatsapp_opt_in?: boolean | null;
       whatsapp_to?: string | null;
+      agent_email?: string | null;
+      attendee_name?: string | null;
+      attendee_phone?: string | null;
     };
 
     /** The server's own record of what this upgrade is for. Fulfilment reads this, never the browser. */
@@ -319,6 +322,16 @@ export async function POST(req: Request) {
       points_to_redeem: 0,
       is_member_at_order: !!prior.is_member_at_order,
       receipt_email: prior.receipt_email ?? null,
+      // An upgrade of an agent sale is still an agent sale, and has to be carried across for the
+      // same reason everything else above is.
+      //
+      // Points are the part that bites. The booking belongs to the VOLUNTEER who paid, so
+      // without this the upgraded order looks like an ordinary purchase by them and
+      // earnedPoints() credits their balance for a pass somebody else is holding -- the exact
+      // thing the agent_email check in fulfil.ts exists to prevent.
+      agent_email: prior.agent_email ?? null,
+      attendee_name: prior.attendee_name ?? null,
+      attendee_phone: prior.attendee_phone ?? null,
       // The buyer asked for this booking's passes on WhatsApp; an upgrade reissues a pass for
       // that same booking, to that same number, under that same consent. What goes out is the
       // ordinary approved passes template with the booking's current passes attached — it makes

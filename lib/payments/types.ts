@@ -186,6 +186,18 @@ export interface PaymentOrder {
   seats_released?: boolean;
   /** The inventory reservation owning this order's seats, numbers and redeemed points. */
   reservation_id?: string | null;
+  /**
+   * Set when a volunteer agent sold this to somebody else, to that volunteer's own sign-in
+   * address. Null on every ordinary sale.
+   *
+   * Fulfilment reads it to decide that NOBODY earns loyalty points on this order: the passes
+   * are for a person at a desk with no account here, and the volunteer who paid did not buy a
+   * ticket for themselves.
+   */
+  agent_email?: string | null;
+  /** Who the passes are for, when an agent sold them. The passes go to receipt_email. */
+  attendee_name?: string | null;
+  attendee_phone?: string | null;
   /** Razorpay refund id, set when we refunded automatically because we could not deliver. */
   auto_refund_id?: string | null;
   auto_refund_at?: string | null;

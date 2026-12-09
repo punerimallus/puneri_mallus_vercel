@@ -190,6 +190,19 @@ export interface EventCartInput {
   loyaltyBalance: number;
   /** Passes this account already holds for the event, excluding bundle seats and free passes. */
   previouslyBought: number;
+  /**
+   * The per-account pass limit, when it is not the usual MAX_TICKETS_PER_ACCOUNT.
+   *
+   * Exists for the volunteer agent desk. The cap is there to stop one person cornering a show's
+   * inventory, which is exactly what an agent selling all afternoon looks like from the
+   * database's point of view — every pass they sell is bought by their account. An agent sale
+   * passes a figure that cannot be reached.
+   *
+   * It does NOT loosen anything else. Real seat availability is counted inside
+   * reserve_order_inventory against the category's capacity, so no value here can oversell an
+   * event; the most it can do is let one account hold more of a show than a member may.
+   */
+  maxSingle?: number;
   /** Bundle offers available on this event, as stored. */
   bundles?: TicketBundle[];
   /** How many units of each bundle the buyer wants: { bundleId: units }. */
@@ -352,9 +365,12 @@ export function quoteEventCart(input: EventCartInput): EventCartQuote {
   const couponDiscount = couponOffer?.discount ?? 0;
   const afterCoupon = Math.max(0, Math.round((subtotal - couponDiscount) * 100) / 100);
 
-  if (input.isLoggedIn && input.previouslyBought + singleQty > MAX_TICKETS_PER_ACCOUNT) {
+  const singleLimit = Number.isFinite(input.maxSingle) && (input.maxSingle as number) > 0
+    ? (input.maxSingle as number)
+    : MAX_TICKETS_PER_ACCOUNT;
+  if (input.isLoggedIn && input.previouslyBought + singleQty > singleLimit) {
     throw new PaymentInputError(
-      `Limit Exceeded: Your main account has already secured ${input.previouslyBought} passes. You can only buy a maximum of ${MAX_TICKETS_PER_ACCOUNT} tickets total across all emails.`,
+      `Limit Exceeded: Your main account has already secured ${input.previouslyBought} passes. You can only buy a maximum of ${singleLimit} tickets total across all emails.`,
     );
   }
 

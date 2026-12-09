@@ -9,8 +9,11 @@ import { ShieldAlert } from 'lucide-react';
  * has to add. Members who signed up by phone have an account email of
  * `<phone>@punerimallus.com`, not their personal address, and guessing wrong is the single most
  * likely reason a volunteer is turned away here.
+ *
+ * Serves both volunteer desks; `variant` only changes the wording.
  */
-export default function NotOnGateList({ email }: { email: string }) {
+export default function NotOnGateList({ email, variant = 'gate' }: { email: string; variant?: 'gate' | 'agent' }) {
+  const isAgent = variant === 'agent';
   const phone = /^(\d{10})@punerimallus\.com$/.exec(email || '');
 
   return (
@@ -19,9 +22,12 @@ export default function NotOnGateList({ email }: { email: string }) {
         <ShieldAlert size={56} className="text-brandRed mx-auto" />
 
         <div className="space-y-2">
-          <h1 className="text-2xl font-black uppercase tracking-widest">Not on the gate list</h1>
+          <h1 className="text-2xl font-black uppercase tracking-widest">
+            Not on the {isAgent ? 'agent' : 'gate'} list
+          </h1>
           <p className="text-sm text-zinc-400 leading-relaxed">
-            You are signed in, but this account has not been added as a gate scanner.
+            You are signed in, but this account has not been added as
+            {isAgent ? ' an agent who can sell passes.' : ' a gate scanner.'}
           </p>
         </div>
 
@@ -31,8 +37,8 @@ export default function NotOnGateList({ email }: { email: string }) {
           </p>
           <p className="text-sm font-bold text-white break-all">{phone ? phone[1] : email || 'unknown'}</p>
           <p className="text-[11px] text-zinc-500 leading-relaxed">
-            They add it in Admin → Gate Volunteers. It has to be exactly this, not another address
-            you use.
+            They add it in Admin → Gate Volunteers{isAgent ? ', under Agents' : ''}. It has to be
+            exactly this, not another address you use.
           </p>
         </div>
 

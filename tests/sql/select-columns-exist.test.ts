@@ -22,6 +22,12 @@ const TABLES = [
   'ticket_bookings', 'ticket_numbers', 'event_ticket_categories', 'payment_orders',
   'inventory_reservations', 'scan_log', 'coupons', 'coupon_redemptions', 'ticket_bundles',
   'event_staff', 'comp_grants',
+  // Referral QR codes. Policed for the same reason as the rest: these selects decide what a
+  // business is owed, and a column that is simply not there fails the whole payout screen.
+  'referral_partners', 'referral_links', 'referral_payouts', 'referral_payout_items',
+  // Claims are written through a function, but the acknowledgement flag is set with a plain
+  // update — so the column name is only checked by this test.
+  'referral_claims',
 ];
 
 /** Source files to read. Routes and the server helpers — everything that talks to Supabase. */
@@ -80,6 +86,10 @@ beforeAll(async () => {
     '20261115_ticket_bundles.sql',
     '20261116_drop_group_tickets.sql',
     '20261117_bundle_sold_counter.sql',
+    // Adds the four referral_* columns to payment_orders, plus the referral tables themselves.
+    '20261207_referrals.sql',
+    // Adds agent_email / attendee_name / attendee_phone to payment_orders, and the AGENT role.
+    '20261209_volunteer_agents.sql',
   ]) {
     await f.db.exec(readFileSync(join(ROOT, 'supabase', 'migrations', name), 'utf8'));
   }

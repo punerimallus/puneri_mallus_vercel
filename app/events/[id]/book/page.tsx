@@ -6,6 +6,9 @@ import { createBrowserClient } from '@supabase/ssr';
 import { useRouter } from 'next/navigation';
 import { waitForOrder, orderRef } from '@/lib/payments/client';
 import { seatsLeft } from '@/lib/payments/seats';
+import ReferralBadge from '@/components/ReferralBadge';
+import { trackPurchase } from '@/components/MetaPixel';
+import CouponWin from '@/components/CouponWin';
 import MyTickets from '@/components/MyTickets';
 import { maskNumber, normalizeWhatsAppNumber } from '@/lib/whatsapp';
 import { salesStatus } from '@/lib/events/sales';
@@ -60,6 +63,8 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
   const [couponOpen, setCouponOpen] = useState(false);
   const [couponInput, setCouponInput] = useState('');
   const [couponChecking, setCouponChecking] = useState(false);
+  /** Set the moment a buyer's own Apply succeeds; CouponWin clears it when the burst is done. */
+  const [couponWin, setCouponWin] = useState(false);
   const [coupon, setCoupon] = useState<{ code: string; summary: string; discount: number; freePasses: number; freeName: string | null; pricedAt: string } | null>(null);
   const [loading, setLoading] = useState(true);
   const [processing, setProcessing] = useState(false);
@@ -149,6 +154,16 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
 
         const { data: { user } } = await supabase.auth.getUser();
         if (user) {
+          // If they arrived here from a business's QR code, tie that scan to this account now
+          // rather than waiting for checkout. It is what lets somebody scan at a shop counter on
+          // their phone, sign in there, then pay from a laptop at home with the business still
+          // credited — the cookie would not have followed them across.
+          //
+          // Fire and forget: nothing on this page depends on the answer, the server reads the
+          // code from its own HttpOnly cookie, and a visitor who never scanned anything simply
+          // gets { claimed: false }.
+          fetch('/api/referrals/claim', { method: 'POST' }).catch(() => undefined);
+
           const { data: profile } = await supabase
             .from('profiles')
             .select('is_member, loyalty_points, loyalty_points_held, phone_number')
@@ -372,11 +387,17 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
   // handler (success or failure) and when the modal is closed without one, because
   // a UPI/app payment can complete even though the checkout tab never reports it.
   /** Returns true if any money was taken, so the caller knows whether the seats are still ours to release. */
-  const settleOrder = async (orderId: string, { fromDismiss = false } = {}): Promise<boolean> => {
+  const settleOrder = async (orderId: string, { fromDismiss = false, amountPaise = 0 } = {}): Promise<boolean> => {
     if (!fromDismiss) showAlert("Payment received. Confirming your passes...", "success");
     const result = await waitForOrder(orderId, { stopIfUnpaid: fromDismiss, timeoutMs: fromDismiss ? 12_000 : 45_000 });
 
     if (result.status === 'FULFILLED' && result.bookingId) {
+      // Reported only on a CONFIRMED booking, never on the ambiguous outcomes below. A payment
+      // we cannot yet confirm may still be refunded, and a Purchase we retract is worse than
+      // one we never sent: Meta optimises ad spend against these, so an overcount quietly
+      // steers money towards the wrong audience. The webhook finishes such orders server-side,
+      // where no browser pixel can fire — a small undercount is the right side to err on.
+      trackPurchase(orderId, amountPaise);
       showAlert("Passes Secured Successfully!", "success");
       router.push(`/tickets/${result.bookingId}`);
       return true;
@@ -488,6 +509,10 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
     try {
       await checkCoupon(code);
       setCouponInput(code);
+      // Here and nowhere else. checkCoupon also runs quietly every time the cart changes, to
+      // re-price the coupon against it — celebrating there would set off fireworks each time
+      // somebody added a pass.
+      setCouponWin(true);
     } catch (e) {
       setCoupon(null);
       showAlert(e instanceof Error ? e.message : 'Could not check that coupon.', 'error');
@@ -570,6 +595,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
 
             const verifyData = await verifyRes.json();
             if (verifyData.success && verifyData.bookingId) {
+              trackPurchase(orderData.id, orderData.amount);
               showAlert("Passes Secured Successfully!", "success");
               router.push(`/tickets/${verifyData.bookingId}`);
               return;
@@ -577,7 +603,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
           } catch {
             // Fall through to polling: the payment may well have gone through.
           }
-          await settleOrder(orderData.id);
+          await settleOrder(orderData.id, { amountPaise: orderData.amount });
         },
         modal: {
           ondismiss: () => {
@@ -586,7 +612,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
             // Only once that comes back unpaid do we hand the seats back, so a payment that
             // landed late is never mistaken for an abandoned checkout.
             if (!handled) {
-              settleOrder(orderData.id, { fromDismiss: true }).then((paid) => {
+              settleOrder(orderData.id, { fromDismiss: true, amountPaise: orderData.amount }).then((paid) => {
                 if (!paid) releaseHeldSeats(orderData.id);
               });
             }
@@ -827,6 +853,15 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
           )}
 
           <div ref={paneRef} className="flex-1 min-h-0 p-5 sm:p-7 md:p-8 pb-6 overflow-y-auto custom-scrollbar">
+            {/* Whose QR brought them here, when one did. Renders nothing for the great majority
+                who arrived off Instagram or a WhatsApp forward, hence empty:hidden on the
+                wrapper - without it every ordinary buyer would get 24px of dead space.
+                Sits above the steps rather than inside one, so the shop's name is still in
+                front of the buyer at the moment they pay, not only when they land. */}
+            <div className="max-w-md mx-auto mb-6 empty:hidden">
+              <ReferralBadge eventId={eventId} />
+            </div>
+
             {salesClosed && (
               <div className="max-w-md mx-auto mb-6 p-4 rounded-2xl border border-red-500/30 bg-red-500/10 text-center">
                 <p className="text-xs font-black uppercase tracking-widest text-red-400">Ticket sales have closed</p>
@@ -1344,6 +1379,15 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
         </div>
       </div>
       )}
+
+      {/* The firecrackers when a coupon lands. Fixed, pointer-events-none, and it unmounts
+          itself, so it can never end up sitting on top of the Pay button. */}
+      <CouponWin
+        show={couponWin}
+        amount={couponOff}
+        freePasses={freePasses}
+        onDone={() => setCouponWin(false)}
+      />
 
       <VenuePanel
         open={venueOpen}

@@ -2,7 +2,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Loader2, UserPlus, ShieldCheck, Trash2, ToggleLeft, ToggleRight,
-  QrCode, Info, Search, CalendarDays, Copy, Check,
+  QrCode, Info, Search, CalendarDays, Copy, Check, Store, ScanLine,
 } from 'lucide-react';
 import { useAlert } from '@/context/AlertContext';
 import { gateIdentifier, gateIdentifierLabel } from '@/lib/payments/staff';
@@ -41,13 +41,23 @@ export default function GateVolunteersPage() {
   const [saving, setSaving] = useState(false);
   const [schemaBehind, setSchemaBehind] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [copiedAgent, setCopiedAgent] = useState(false);
 
   const [email, setEmail] = useState('');
   const [eventId, setEventId] = useState('');
+  /**
+   * Which job this volunteer is being given. Two separate lists, not a ranking.
+   *
+   * SCANNER admits people at the door; AGENT sells passes at a desk with their own money. The
+   * same person can be on both lists, which is one person doing two jobs at a small event, and
+   * adding them to one never touches the other.
+   */
+  const [role, setRole] = useState<'SCANNER' | 'AGENT'>('SCANNER');
   const [note, setNote] = useState('');
   const [query, setQuery] = useState('');
 
   const gateLink = typeof window === 'undefined' ? '/gate' : `${window.location.origin}/gate`;
+  const agentLink = typeof window === 'undefined' ? '/agent' : `${window.location.origin}/agent`;
 
   const load = useCallback(async () => {
     setLoading(true);
@@ -91,7 +101,7 @@ export default function GateVolunteersPage() {
       const res = await fetch('/api/admin/staff', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ email: clean, eventId: eventId || null, note: note.trim() || null }),
+        body: JSON.stringify({ email: clean, eventId: eventId || null, note: note.trim() || null, role }),
       });
       const data = await res.json();
       if (!res.ok) {
@@ -140,10 +150,15 @@ export default function GateVolunteersPage() {
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     if (!q) return staff;
-    return staff.filter((s) => s.email.toLowerCase().includes(q) || (s.note || '').toLowerCase().includes(q));
+    return staff.filter((s) =>
+      s.email.toLowerCase().includes(q)
+      || (s.note || '').toLowerCase().includes(q)
+      // So that typing "agent" or "scanner" filters by job, which is the obvious thing to try.
+      || (s.role || '').toLowerCase().includes(q));
   }, [staff, query]);
 
   const activeCount = staff.filter((s) => s.active).length;
+  const agentCount = staff.filter((s) => s.active && s.role === 'AGENT').length;
 
   return (
     <div className="max-w-5xl mx-auto px-4 sm:px-6 pt-24 pb-32 text-white">
@@ -152,7 +167,7 @@ export default function GateVolunteersPage() {
           Gate <span className="text-brandRed">Volunteers</span>
         </h1>
         <p className="text-xs font-bold uppercase tracking-[0.2em] text-zinc-500">
-          Who can scan passes at the door
+          Who can scan passes at the door, and who can sell them
         </p>
       </header>
 
@@ -171,6 +186,27 @@ export default function GateVolunteersPage() {
         <div className="flex items-center gap-2 mb-5">
           <UserPlus size={16} className="text-brandRed" />
           <h2 className="text-sm font-black uppercase tracking-widest">Add a volunteer</h2>
+        </div>
+
+        {/* The job, chosen first because it changes what the rest of the form means. */}
+        <div className="mb-5 flex gap-2">
+          {([
+            { value: 'SCANNER', label: 'Scans at the door', icon: <ScanLine size={13} /> },
+            { value: 'AGENT', label: 'Sells passes', icon: <Store size={13} /> },
+          ] as const).map((opt) => (
+            <button
+              key={opt.value}
+              type="button"
+              onClick={() => setRole(opt.value)}
+              className={`flex items-center gap-2 px-4 py-2.5 rounded-xl border text-[10px] font-black uppercase tracking-widest transition-all active:scale-95 ${
+                role === opt.value
+                  ? 'border-brandRed/50 bg-brandRed/15 text-white'
+                  : 'border-white/10 bg-black/40 text-zinc-500 hover:text-zinc-300'
+              }`}
+            >
+              {opt.icon} {opt.label}
+            </button>
+          ))}
         </div>
 
         <div className="grid gap-4 sm:grid-cols-[1.3fr_1fr_1fr_auto] items-end">
@@ -224,9 +260,10 @@ export default function GateVolunteersPage() {
         <div className="mt-5 flex items-start gap-2 text-[11px] text-zinc-500 leading-relaxed">
           <Info size={13} className="mt-0.5 shrink-0" />
           <p>
-            They must sign in to the site with this exact number. They will only be able to open the
-            gate scanner — not the admin panel — and every person they admit is recorded against
-            their name.
+            They must sign in to the site with this exact number.
+            {role === 'AGENT'
+              ? ' They will only be able to open the agent desk — not the admin panel — and every pass they sell is recorded against their name. They pay with their own money and collect the cash themselves; no member discount, coupon or loyalty points apply to what they sell.'
+              : ' They will only be able to open the gate scanner — not the admin panel — and every person they admit is recorded against their name.'}
           </p>
         </div>
       </div>
@@ -257,6 +294,29 @@ export default function GateVolunteersPage() {
             {copied ? 'Copied' : 'Copy'}
           </button>
         </div>
+
+        {/* Agents have no QR to scan, so unlike the gate this link is the ONLY way in. */}
+        <p className="text-[11px] text-zinc-500 mt-5 mb-3 leading-relaxed">
+          Selling desk. There is no QR that opens this one, so agents need the link itself —
+          worth saving to their home screen before the doors open.
+        </p>
+        <div className="flex items-center gap-2 flex-wrap">
+          <code className="flex-1 min-w-[200px] bg-black/50 border border-white/10 rounded-xl px-4 py-3 text-xs text-zinc-300 font-mono break-all">
+            {agentLink}
+          </code>
+          <button
+            onClick={() => {
+              navigator.clipboard?.writeText(agentLink).then(() => {
+                setCopiedAgent(true);
+                setTimeout(() => setCopiedAgent(false), 1800);
+              });
+            }}
+            className="bg-white/5 border border-white/15 px-5 py-3 rounded-xl font-black uppercase tracking-widest text-xs active:scale-95 flex items-center gap-2"
+          >
+            {copiedAgent ? <Check size={13} className="text-green-500" /> : <Copy size={13} />}
+            {copiedAgent ? 'Copied' : 'Copy'}
+          </button>
+        </div>
       </div>
 
       <div className="rounded-3xl border border-white/10 bg-zinc-950/60 overflow-hidden">
@@ -264,8 +324,10 @@ export default function GateVolunteersPage() {
           <div className="flex items-center gap-2">
             <ShieldCheck size={16} className="text-brandRed" />
             <h2 className="text-sm font-black uppercase tracking-widest">
-              On the gate list
-              <span className="ml-2 text-zinc-500 font-bold">{activeCount} active</span>
+              Volunteers
+              <span className="ml-2 text-zinc-500 font-bold">
+                {activeCount} active{agentCount > 0 && `, ${agentCount} selling`}
+              </span>
             </h2>
           </div>
           <div className="relative">
@@ -286,7 +348,7 @@ export default function GateVolunteersPage() {
         ) : filtered.length === 0 ? (
           <div className="py-16 px-6 text-center space-y-2">
             <p className="text-sm font-bold uppercase tracking-widest text-zinc-500">
-              {staff.length === 0 ? 'Nobody on the gate list yet' : 'No matches'}
+              {staff.length === 0 ? 'No volunteers added yet' : 'No matches'}
             </p>
             {staff.length === 0 && (
               <p className="text-xs text-zinc-600">
@@ -312,13 +374,23 @@ export default function GateVolunteersPage() {
                 </div>
 
                 <span
+                  className={`shrink-0 flex items-center gap-1.5 px-2.5 py-1 rounded-md border text-[10px] font-black uppercase tracking-widest ${
+                    s.role === 'AGENT'
+                      ? 'text-amber-300 border-amber-500/30 bg-amber-500/10'
+                      : 'text-sky-300 border-sky-500/30 bg-sky-500/10'
+                  }`}
+                >
+                  {s.role === 'AGENT' ? <><Store size={11} /> Agent</> : <><ScanLine size={11} /> Scanner</>}
+                </span>
+
+                <span
                   className={`shrink-0 px-2.5 py-1 rounded-md border text-[10px] font-black uppercase tracking-widest ${
                     s.active
                       ? 'text-green-400 border-green-500/30 bg-green-500/10'
                       : 'text-zinc-500 border-white/10 bg-white/5'
                   }`}
                 >
-                  {s.active ? 'Can scan' : 'Switched off'}
+                  {s.active ? (s.role === 'AGENT' ? 'Can sell' : 'Can scan') : 'Switched off'}
                 </span>
 
                 <div className="flex items-center gap-2 shrink-0">

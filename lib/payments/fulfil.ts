@@ -262,6 +262,19 @@ export function buildIssuedTickets(order: PaymentOrder, allocations: Allocation[
  * double-credit someone.
  */
 export function earnedPoints(order: PaymentOrder): number {
+  // An agent sale earns nobody anything.
+  //
+  // The passes are for somebody standing at a desk who has no account here, and the volunteer
+  // who paid did not buy a ticket for themselves — the order is in their name only because
+  // they handed over the money. Crediting them would be a loyalty-points commission on other
+  // people's purchases, which is exactly what we decided agents do NOT get; worse, a volunteer
+  // who is a lifetime member would earn at the MEMBER rate, because is_member_at_order records
+  // the payer's status.
+  //
+  // Here rather than at the two call sites on purpose: the award and the refund claw-back both
+  // read this one function, so they cannot disagree about what an agent sale was worth.
+  if (order.agent_email) return 0;
+
   const snap = order.event_snapshot || {};
   return Number(order.is_member_at_order ? snap.memberPoints : snap.nonMemberPoints) || 0;
 }

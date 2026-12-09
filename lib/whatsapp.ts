@@ -62,6 +62,43 @@ export function normalizeWhatsAppNumber(input: string | null | undefined): strin
   return null;
 }
 
+/**
+ * Where a WhatsApp copy of the passes should go — or null for "do not send".
+ *
+ * Pulled out of the order route and made pure because of what it decides: which phone receives
+ * our Meta-approved template. Buried in a nested ternary on the money path, a wrong branch here
+ * would send somebody else's tickets to the wrong person, and nothing would fail loudly.
+ *
+ * The two cases are deliberately asymmetric:
+ *
+ *   PUBLIC sale  the buyer's own VERIFIED profile number, and only if they opted in. A number
+ *                from the request body would let anybody send our template anywhere.
+ *   AGENT sale   the number the volunteer typed, because the attendee is standing at a desk and
+ *                has no account here to hold a verified number. Safe enough because the caller
+ *                must be on the AGENT list, and because a message is only ever sent for a PAID,
+ *                FULFILLED order — so each one costs the sender the price of a ticket.
+ *
+ * Anything that is not a real Indian mobile returns null, so a typo at a busy desk means "no
+ * WhatsApp", never a failed sale or a message to a stranger.
+ */
+export function whatsappDestination(input: {
+  /** Is the WhatsApp integration configured at all? */
+  enabled: boolean;
+  /** Is this a volunteer agent selling to somebody else? */
+  agentSale: boolean;
+  /** The number the agent typed for the attendee. */
+  typedPhone?: string | null;
+  /** Did a public buyer tick the box? Ignored for an agent sale. */
+  optIn: boolean;
+  /** The buyer's own verified number. Never used for an agent sale — it is the AGENT's. */
+  profilePhone?: string | null;
+}): string | null {
+  if (!input.enabled) return null;
+  if (input.agentSale) return normalizeWhatsAppNumber(input.typedPhone);
+  if (!input.optIn) return null;
+  return normalizeWhatsAppNumber(input.profilePhone);
+}
+
 /** "+91 98••• ••210" for showing back to the customer. */
 export function maskNumber(number: string | null | undefined): string {
   const d = String(number || '').replace(/[^\d]/g, '');

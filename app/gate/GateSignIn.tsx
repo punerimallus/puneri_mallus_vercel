@@ -1,5 +1,5 @@
 "use client";
-import { LogIn, ScanLine } from 'lucide-react';
+import { LogIn, ScanLine, Store } from 'lucide-react';
 
 /**
  * Shown at the gate when nobody is signed in.
@@ -9,19 +9,38 @@ import { LogIn, ScanLine } from 'lucide-react';
  * to navigate anywhere — clicking it is what brings up the sign-in everyone else uses. Sending
  * them to /auth/login instead would be a dead end: that page is admin-only and signs a volunteer
  * straight back out.
+ *
+ * Serves both volunteer desks. `variant` only changes the wording and the icon — the sign-in
+ * itself is the same one every member uses, and which list they are on is decided server-side
+ * by the layout that renders this.
  */
-export default function GateSignIn() {
+const COPY = {
+  gate: {
+    title: 'Gate scanner',
+    hint: 'Sign in with the phone number the organisers added to the gate list, then scan the pass again.',
+    cta: 'Sign in to scan',
+    where: 'Admin → Gate Volunteers',
+  },
+  agent: {
+    title: 'Agent desk',
+    hint: 'Sign in with the phone number the organisers added to the agent list, then start selling.',
+    cta: 'Sign in to sell',
+    where: 'Admin → Gate Volunteers → Agents',
+  },
+} as const;
+
+export default function GateSignIn({ variant = 'gate' }: { variant?: 'gate' | 'agent' }) {
+  const copy = COPY[variant];
   return (
     <div className="min-h-screen flex items-center justify-center px-6">
       <div className="max-w-sm w-full text-center space-y-7">
-        <ScanLine size={56} className="text-brandRed mx-auto" />
+        {variant === 'agent'
+          ? <Store size={56} className="text-brandRed mx-auto" />
+          : <ScanLine size={56} className="text-brandRed mx-auto" />}
 
         <div className="space-y-2">
-          <h1 className="text-2xl font-black uppercase tracking-widest">Gate scanner</h1>
-          <p className="text-sm text-zinc-400 leading-relaxed">
-            Sign in with the phone number the organisers added to the gate list, then scan the
-            pass again.
-          </p>
+          <h1 className="text-2xl font-black uppercase tracking-widest">{copy.title}</h1>
+          <p className="text-sm text-zinc-400 leading-relaxed">{copy.hint}</p>
         </div>
 
         {/* Any click opens the site-wide phone sign-in. */}
@@ -29,11 +48,11 @@ export default function GateSignIn() {
           type="button"
           className="w-full bg-brandRed text-white py-5 rounded-2xl font-black uppercase tracking-widest text-xs active:scale-95 transition-all flex items-center justify-center gap-2 shadow-[0_0_30px_rgba(255,0,0,0.25)]"
         >
-          <LogIn size={15} /> Sign in to scan
+          <LogIn size={15} /> {copy.cta}
         </button>
 
         <p className="text-[11px] text-zinc-600 leading-relaxed">
-          Not on the list yet? Ask an organiser to add you in Admin → Gate Volunteers.
+          Not on the list yet? Ask an organiser to add you in {copy.where}.
         </p>
       </div>
     </div>

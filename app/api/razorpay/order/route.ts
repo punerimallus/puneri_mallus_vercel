@@ -1,4 +1,5 @@
-import { getRequestUser } from '@/lib/admin';
+import { checkAdminAccess, getRequestUser } from '@/lib/admin';
+import { canSellEvent, resolveAgentActor, type AgentActor, type StaffDb } from '@/lib/payments/staff';
 import { NextResponse } from 'next/server';
 import { razorpay, supabaseAdmin, getEventSnapshot, reserveForCheckout, releaseReservation, claimCoupon, releaseCoupon } from '@/lib/payments/server';
 import {
@@ -18,7 +19,9 @@ import { asMarkerDb, checkSchema, SCHEMA_BEHIND_MESSAGE } from '@/lib/payments/s
 import { RATE_RULES, rateKey, rateLimit } from '@/lib/rate-limit';
 import { salesStatus } from '@/lib/events/sales';
 import { isOldEnough } from '@/lib/dob';
-import { normalizeWhatsAppNumber, whatsappEnabled } from '@/lib/whatsapp';
+import { whatsappDestination, whatsappEnabled } from '@/lib/whatsapp';
+import { cookieFromHeader, REFERRAL_COOKIE } from '@/lib/referrals/core';
+import { stampFor, type ReferralStamp } from '@/lib/referrals/server';
 import { randomUUID } from 'crypto';
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -29,6 +32,26 @@ function cleanEmail(value: unknown): string | null {
   return EMAIL_RE.test(v) ? v : null;
 }
 
+/** Whitespace-collapsed, length-capped free text, or null. For the attendee's name and phone. */
+function text(value: unknown, max: number): string | null {
+  const s = String(value ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
+  return s.length > 0 ? s : null;
+}
+
+/**
+ * The per-account pass limit used for an agent sale: high enough that it is never the thing
+ * that stops a sale.
+ *
+ * It is a large number rather than "no limit" on purpose. The cap is one argument to
+ * reserve_order_inventory, and passing a figure keeps that argument doing what it always did
+ * instead of teaching the reservation function a new idea of "unlimited" — which is the kind of
+ * change that has to be got right in SQL, under a row lock, on a live box office.
+ *
+ * It is not what protects the event. Seats are counted against each category's capacity inside
+ * the reservation, so the real ceiling on an agent sale is the show selling out.
+ */
+const AGENT_PASS_LIMIT = 100_000;
+
 export async function POST(req: Request) {
   // Tracked outside the try so a failure anywhere after reserving can hand the seats back.
   let reservationId: string | null = null;
@@ -36,6 +59,23 @@ export async function POST(req: Request) {
   try {
     const body = await req.json();
     const { paymentType, plan, cart, eventId, pointsToRedeem = 0 } = body;
+
+    /**
+     * A volunteer agent selling a pass to somebody standing in front of them.
+     *
+     * Its PRESENCE is a request, never a permission. The role is checked against event_staff on
+     * the server below, and a caller who is not on the agent list gets a 403 — so adding this
+     * object to a request buys an ordinary buyer nothing except an exemption check they fail.
+     */
+    const agentRequest = body.agentSale && typeof body.agentSale === 'object'
+      ? (body.agentSale as { name?: unknown; email?: unknown; phone?: unknown })
+      : null;
+
+    // Agents sell event passes. A membership or a Mart plan belongs to the person who holds it,
+    // so there is nothing for an agent to sell on somebody else's behalf.
+    if (agentRequest && paymentType !== 'EVENT_TICKET') {
+      throw new PaymentInputError('An agent can only sell event passes.');
+    }
 
     const user = await getRequestUser();
     if (!user) return NextResponse.json({ error: 'Please log in to continue.' }, { status: 401 });
@@ -107,9 +147,34 @@ export async function POST(req: Request) {
     /** Set once a coupon has been claimed, so the catch below knows to give it back. */
     let claimedCoupon: Coupon | null = null;
     let couponDiscount = 0;
+    /**
+     * The business whose QR brought this buyer, if any.
+     *
+     * Resolved from the pm_ref COOKIE, never from the request body. A referral code that
+     * arrives in a JSON payload is a number anyone can type, and it is attached to money we
+     * later pay out to a third party. See lib/referrals/server.ts.
+     */
+    let referralStamp: ReferralStamp | null = null;
+    /**
+     * Who sold this, and who it is for. Null for every ordinary sale.
+     *
+     * The agent's email comes from their SESSION, not from `agentRequest` — this is the audit
+     * trail for cash a volunteer handled, so the browser must not get to choose whose name is
+     * on it.
+     */
+    let agentFields: { agent_email: string; attendee_name: string | null; attendee_phone: string | null } | null = null;
     // WhatsApp copy of the tickets: only when the buyer opted in, the feature is configured, and the profile has a valid mobile.
     // The number always comes from the verified profile phone, never from the request.
-    const whatsappTo = body.whatsappOptIn === true && whatsappEnabled() ? normalizeWhatsAppNumber(profile?.phone_number) : null;
+    // Where a WhatsApp copy of the passes goes, if anywhere. The rule itself lives in
+    // lib/whatsapp.ts, pure and tested — it decides which number receives our approved
+    // template, which is not a decision that belongs in a ternary halfway down a 400-line route.
+    const whatsappTo = whatsappDestination({
+      enabled: whatsappEnabled(),
+      agentSale: !!agentRequest,
+      typedPhone: text(agentRequest?.phone, 20),
+      optIn: body.whatsappOptIn === true,
+      profilePhone: profile?.phone_number,
+    });
     const whatsappFields = paymentType === 'EVENT_TICKET' && whatsappTo ? { whatsapp_opt_in: true, whatsapp_to: whatsappTo } : {};
     let receiptEmail = cleanEmail(body.email) || cleanEmail(body.invoiceEmail) || cleanEmail(profile?.email) || cleanEmail(user.email);
 
@@ -188,6 +253,28 @@ export async function POST(req: Request) {
       // Points already promised to another open checkout of theirs are not available here.
       const availablePoints = Math.max(0, (profile?.loyalty_points || 0) - (profile?.loyalty_points_held || 0));
 
+      // --- the agent desk -----------------------------------------------------------------
+      // Checked HERE, against event_staff, with the event id this order is actually for. The
+      // screen at /agent already refuses to draw for anybody else, but a screen is not an
+      // access control: this is the check that matters, and an event-scoped agent who edits the
+      // event id in the request fails it.
+      let agent: AgentActor | null = null;
+      if (agentRequest) {
+        const { isAdmin } = await checkAdminAccess();
+        agent = await resolveAgentActor(
+          db as unknown as StaffDb,
+          { id: user.id, email: user.email ?? undefined },
+          isAdmin,
+        );
+        if (!agent) {
+          throw new PaymentInputError('You are not on the agent list, so you cannot sell passes for someone else.', 403);
+        }
+        if (!canSellEvent(agent, eventId)) {
+          throw new PaymentInputError('You are not allowed to sell passes for this event.', 403);
+        }
+      }
+      const isAgentSale = !!agent;
+
       // --- the coupon ---------------------------------------------------------------------
       // Claimed BEFORE the quote, because the quote prices an offer and must only ever price
       // one this buyer is actually entitled to. claim_coupon checks and increments the use
@@ -195,7 +282,10 @@ export async function POST(req: Request) {
       // granted exactly ten times. The reservation id is generated here so the claim can be
       // tied to it and handed back by the same paths that hand back seats.
       reservationId = randomUUID();
-      const typedCode = normalizeCode(body.couponCode);
+      // Never on an agent sale. A coupon belongs to the person it was issued to; an agent typing
+      // one would be spending somebody else's offer, or their own over and over on strangers'
+      // tickets. An agent sells at the posted price.
+      const typedCode = isAgentSale ? null : normalizeCode(body.couponCode);
       if (typedCode) {
         claimedCoupon = await claimCoupon({
           code: typedCode,
@@ -206,25 +296,86 @@ export async function POST(req: Request) {
         });
       }
 
+      // An agent sale is priced as a STRANGER's purchase, not as the volunteer's own.
+      //
+      // Every exemption below is there because the alternative is wrong in a way somebody would
+      // have to unpick by hand later:
+      //
+      //   isMember / memberDiscount   a volunteer who happens to be a lifetime member would
+      //                               otherwise hand member pricing to every walk-up all day
+      //   loyalty points              would quietly spend the volunteer's own points balance on
+      //                               tickets for people they have never met
+      //   previouslyBought / maxSingle the cap counts passes held by the BUYER's account, and on
+      //                               an agent sale that is the volunteer -- so the eighth pass
+      //                               of the afternoon would be refused
+      //
+      // What is NOT exempted: seat availability. reserve_order_inventory still counts every seat
+      // against the category's capacity, so no agent can oversell a show.
       const quote = quoteEventCart({
         cart,
         categories: categories as TicketCategory[],
         isLoggedIn: true,
-        isMember: !!profile?.is_member,
-        memberDiscountPercent: eventSnapshot.memberDiscount || 0,
-        pointsToRedeem,
-        loyaltyBalance: availablePoints,
-        previouslyBought,
+        isMember: isAgentSale ? false : !!profile?.is_member,
+        memberDiscountPercent: isAgentSale ? 0 : (eventSnapshot.memberDiscount || 0),
+        pointsToRedeem: isAgentSale ? 0 : pointsToRedeem,
+        loyaltyBalance: isAgentSale ? 0 : availablePoints,
+        previouslyBought: isAgentSale ? 0 : previouslyBought,
         coupon: claimedCoupon,
         bundles: (bundleOffers || []) as TicketBundle[],
         bundleCart: body.bundles,
+        ...(isAgentSale ? { maxSingle: AGENT_PASS_LIMIT } : {}),
       });
       lines = quote.lines;
       pointsApplied = quote.pointsApplied;
       couponDiscount = quote.couponDiscount;
       basePrice = quote.total;
-      receiptEmail = cleanEmail(body.email) || receiptEmail;
-      if (!receiptEmail) throw new PaymentInputError('A valid email is required to deliver your passes.');
+      if (isAgentSale) {
+        // ONLY the attendee's address, with no fallback. The chain that computes receiptEmail
+        // further up ends at the signed-in account, which on an agent sale is the volunteer --
+        // so a blank field would quietly post somebody else's passes to the person who sold
+        // them, and the attendee would walk away with nothing.
+        receiptEmail = cleanEmail(agentRequest?.email);
+        if (!receiptEmail) {
+          throw new PaymentInputError("Enter the attendee's email address — their passes are sent there.");
+        }
+        agentFields = {
+          agent_email: agent?.email || (user.email ?? ''),
+          attendee_name: text(agentRequest?.name, 120),
+          attendee_phone: text(agentRequest?.phone, 20),
+        };
+      } else {
+        receiptEmail = cleanEmail(body.email) || receiptEmail;
+        if (!receiptEmail) throw new PaymentInputError('A valid email is required to deliver your passes.');
+      }
+
+      // Did a business's QR code bring this sale? Read off our own cookie, checked against this
+      // event, and priced from the quote we just computed rather than anything the browser said.
+      //
+      // Resolved here, before the seats are taken, only because this is where the quote is. It
+      // cannot fail the checkout: stampFor swallows every error and returns null, and the catch
+      // is belt-and-braces for anything it somehow lets through. A missing referrals migration,
+      // a dead code or a deleted business all mean the same thing — sell the ticket, credit
+      // nobody. Losing a ₹90 commission row an admin can reconstruct is not worth risking a sale.
+      //
+      // Skipped entirely on an agent sale, and that is not a nicety. The volunteer's own browser
+      // may be carrying a pm_ref cookie from a QR they scanned themselves weeks ago — and their
+      // account may hold a claim besides. Either one would credit that business for every pass
+      // the volunteer sold all afternoon: real money out of the door for sales no shop's poster
+      // had anything to do with, and nothing on the payout report would look wrong.
+      if (!isAgentSale) {
+        try {
+          referralStamp = await stampFor(
+            cookieFromHeader(req.headers.get('cookie'), REFERRAL_COOKIE),
+            eventId,
+            quote,
+            // Lets a claim made on another device decide this sale, and lets the cookie in this
+            // browser be promoted into one. From the session, never the request body.
+            user.id,
+          );
+        } catch (e) {
+          console.error('REFERRAL_STAMP_SKIPPED:', e);
+        }
+      }
 
       // THE important change: take the seats, the ticket numbers and the points now, before the
       // buyer is sent to Razorpay. If this throws, nobody has been charged a paisa.
@@ -268,8 +419,12 @@ export async function POST(req: Request) {
         ],
         points: pointsApplied,
         ttlSeconds: HOLD_TTL_SECONDS,
-        maxSingle: MAX_TICKETS_PER_ACCOUNT,
-        maxBundles: MAX_BUNDLES_PER_ACCOUNT,
+        // The quote above has already refused anything over the limit; these are the database's
+        // own copy of the same rule, enforced under a row lock so two tabs cannot both slip past
+        // it. Raised together for an agent, or the reservation would reject the sale the quote
+        // just allowed.
+        maxSingle: isAgentSale ? AGENT_PASS_LIMIT : MAX_TICKETS_PER_ACCOUNT,
+        maxBundles: isAgentSale ? AGENT_PASS_LIMIT : MAX_BUNDLES_PER_ACCOUNT,
       });
     } else {
       // FOOTBALL registration no longer takes payment; anything else is not a product we sell.
@@ -312,6 +467,14 @@ export async function POST(req: Request) {
       reservation_id: reservationId,
       allocated_tickets: allocations,
       ...whatsappFields,
+      // Written in the SAME insert as the order, never as a follow-up update: a second write
+      // could fail after the order exists, and a referred sale that lost its referral is
+      // indistinguishable from an ordinary one. Null when nobody is being credited.
+      ...(referralStamp ?? {}),
+      // Same insert, same reasoning: an agent sale that lost track of its agent is
+      // indistinguishable from a volunteer buying eight passes for themselves, and this is the
+      // record of cash somebody handled on our behalf.
+      ...(agentFields ?? {}),
     };
     const { error: insertErr } = await db.from('payment_orders').insert(orderRow);
     if (insertErr) {

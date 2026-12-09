@@ -13,8 +13,16 @@ export default function PrivacyPage() {
       content: "Images uploaded to the Archive or Event posters are hosted on public buckets. By uploading, you grant the community rights to display these assets across the PM Terminal."
     },
     {
+      // This said "no third-party behavioral tracking is injected" until the Meta Pixel went in
+      // for the ads. A privacy policy that is out of date is worse than one that admits to
+      // something: it is a false statement about personal data on a page people are asked to
+      // trust, and the thing it denies is readable in our own page source.
       title: "Tracking Protocols",
-      content: "We use essential cookies to maintain your session status. No third-party behavioral tracking is injected into the cinematic experience."
+      content: "We use essential cookies to keep you signed in and to remember which partner's QR code brought you here, so that business can be credited for the referral. We also run the Meta (Facebook) Pixel on public pages to measure our advertising, which reports page views and completed ticket purchases to Meta. Staff pages are excluded. We do not run it on the box office or the door scanner, and we never send Meta your name, email or phone number."
+    },
+    {
+      title: "Referral QR Codes",
+      content: "Scanning a partner business's QR code stores a reference to that business in your browser for up to 30 days, and against your account once you sign in, so the commission goes to the right place. Partner businesses are shown how many scans and sales their code produced. They are never shown who bought a ticket."
     }
   ];
 

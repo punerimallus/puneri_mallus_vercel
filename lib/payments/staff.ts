@@ -10,6 +10,19 @@
 export type GateRole = 'ADMIN' | 'SCANNER';
 
 /**
+ * The two jobs a volunteer can be given.
+ *
+ *   SCANNER  admits people at the door
+ *   AGENT    sells passes at a desk, paying with their own money and collecting cash
+ *
+ * Kept apart deliberately. Selling handles money and admitting does not, so nobody should end
+ * up able to sell because somebody put them on the door list. A volunteer doing both jobs at a
+ * small event has two rows, which the unique index allows since 20261209_volunteer_agents.sql
+ * widened it to include the role.
+ */
+export type StaffRole = 'SCANNER' | 'AGENT';
+
+/**
  * Members sign in with their phone, and the entry gate creates their account as
  * `<phone>@punerimallus.com`. That ghost address — not their personal one — is the email the
  * gate sees, so a volunteer added as "them@gmail.com" would never match.
@@ -61,10 +74,37 @@ export interface StaffDb {
 }
 
 /**
+ * The one database read both roles share: this person's active rows for the role being asked
+ * about, and which event (if any) they are limited to.
+ *
+ * Returns null for "not staff", including when the lookup FAILED. Never falling open is the
+ * point: if we cannot tell whether somebody is on a list, they are not on it.
+ */
+async function staffScope(
+  db: StaffDb,
+  email: string,
+  want: StaffRole,
+): Promise<{ eventId: string | null } | null> {
+  const { data, error } = await db.from('event_staff').select('email, role, event_id, active').ilike('email', email);
+  if (error) return null;
+
+  const rows = (data || []).filter((r) => r.active && r.role === want);
+  if (rows.length === 0) return null;
+
+  // A global row beats an event-scoped one.
+  const global = rows.find((r) => !r.event_id);
+  return { eventId: global ? null : rows[0].event_id };
+}
+
+/**
  * Decide what this signed-in person may scan.
  *
  * `isAdmin` comes from the existing admin check. Volunteer rows are matched on the email
  * case-insensitively, the same way admins are.
+ *
+ * Only ever returns ADMIN or SCANNER. An agent is not a scanner: being trusted to take money at
+ * a desk says nothing about being on the door, and this function is what the gate's own
+ * authorisation rests on.
  */
 export async function resolveGateActor(
   db: StaffDb,
@@ -75,22 +115,61 @@ export async function resolveGateActor(
   if (isAdmin) return { role: 'ADMIN', email: user.email || '', userId: user.id, eventId: null };
   if (!user.email) return null;
 
-  const { data, error } = await db.from('event_staff').select('email, role, event_id, active').ilike('email', user.email);
-  if (error) {
-    // Never fall open: if we cannot tell, this person is not staff.
-    return null;
-  }
-  const rows = (data || []).filter((r) => r.active && r.role === 'SCANNER');
-  if (rows.length === 0) return null;
+  const scope = await staffScope(db, user.email, 'SCANNER');
+  if (!scope) return null;
 
-  // A global row beats an event-scoped one.
-  const global = rows.find((r) => !r.event_id);
-  return {
-    role: 'SCANNER',
-    email: user.email,
-    userId: user.id,
-    eventId: global ? null : rows[0].event_id,
-  };
+  return { role: 'SCANNER', email: user.email, userId: user.id, eventId: scope.eventId };
+}
+
+/** Who is at the agent desk, and which event they may sell for. */
+export interface AgentActor {
+  role: 'ADMIN' | 'AGENT';
+  email: string;
+  userId: string | null;
+  /** null for an admin or a global agent; otherwise the one event they may sell. */
+  eventId: string | null;
+}
+
+/**
+ * Decide whether this signed-in person may sell a pass to somebody else.
+ *
+ * A separate type from GateActor on purpose, rather than another value in GateRole. If AGENT
+ * were a GateRole then an agent actor would type-check everywhere a scanner is expected, and
+ * canScanEvent() would happily wave one through the door. Keeping the types apart means the
+ * compiler refuses that rather than a reviewer having to notice it.
+ */
+export async function resolveAgentActor(
+  db: StaffDb,
+  user: { id: string; email?: string } | null,
+  isAdmin: boolean,
+): Promise<AgentActor | null> {
+  if (!user) return null;
+  if (isAdmin) return { role: 'ADMIN', email: user.email || '', userId: user.id, eventId: null };
+  if (!user.email) return null;
+
+  const scope = await staffScope(db, user.email, 'AGENT');
+  if (!scope) return null;
+
+  return { role: 'AGENT', email: user.email, userId: user.id, eventId: scope.eventId };
+}
+
+/**
+ * May this agent sell for `eventId`?
+ *
+ * Checked on the server at the moment the order is created, not merely used to draw the screen.
+ * An event-scoped agent who hand-edits the event id in the request gets a 403, because this is
+ * the function the order route calls.
+ */
+export function canSellEvent(actor: AgentActor, eventId: string | null | undefined): boolean {
+  if (actor.role === 'ADMIN') return true;
+  if (!actor.eventId) return true;
+  return !!eventId && actor.eventId === eventId;
+}
+
+/** Which events an agent is limited to, for display. */
+export function agentScopeLabel(actor: AgentActor): string {
+  if (actor.role === 'ADMIN') return 'All events (admin)';
+  return actor.eventId ? 'One event' : 'All events';
 }
 
 /** May this actor scan a pass belonging to `eventId`? */
