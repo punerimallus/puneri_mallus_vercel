@@ -17,7 +17,7 @@ import {
 import { BookingInsert, FulfilmentDeps, fulfilOrder } from './fulfil';
 import { DeliveryDeps, DeliveryOptions, deliverOrderEmail } from './delivery';
 import { nextMartExpiry, needsCategoryPrices, passPriceLookup, sumPaid, sumExtraCharges, type CategoryPrice, type PricedPass } from './pricing';
-import { whatsappConfig, whatsappEnabled, sendTicketOnWhatsApp, maskNumber } from '@/lib/whatsapp';
+import { whatsappConfig, whatsappEnabled, sendTicketOnWhatsApp, maskNumber, greetingFirstName } from '@/lib/whatsapp';
 import { formatEventDate } from './format';
 import { groupSizeOf, progressOf } from './scan';
 import { fetchLogoBase64, generateTicketPdf, pdfPasses } from './ticket-pdf';
@@ -618,13 +618,19 @@ export const deliveryDeps: DeliveryDeps = {
     if (!order.whatsapp_to || !order.booking_id) return { status: 'SKIPPED', error: 'No WhatsApp number on the order' };
     const pdf = await renderBookingPdf(order.booking_id);
     if (!pdf) return { status: 'FAILED', error: 'Booking not found' };
-    const profile = order.user_id
+    // Never read on an agent sale. The order belongs to the VOLUNTEER who paid, so this profile
+    // is theirs — and the attendee's name is OPTIONAL at the desk, so keying this on
+    // `attendee_name` instead would quietly bring the bug back: a blank name would fall through
+    // to the seller and greet Anjali as Ravi. Keyed on agent_email, a nameless agent sale gets
+    // "Hi there", which is right. It also saves a query on every sale a desk makes.
+    const profile = !order.agent_email && order.user_id
       ? ((await supabaseAdmin().from('profiles').select('full_name').eq('id', order.user_id).maybeSingle()).data as { full_name: string | null } | null)
       : null;
     const ev = order.event_snapshot;
     const res = await sendTicketOnWhatsApp(cfg, {
       to: order.whatsapp_to,
-      buyerName: (profile?.full_name || '').split(' ')[0] || 'there',
+      // The attendee the agent typed in, when there is one; otherwise the buyer's own profile.
+      buyerName: greetingFirstName(order.attendee_name, profile?.full_name),
       eventTitle: ev?.title || 'your event',
       eventWhen: [formatEventDate(ev?.date), ev?.time].filter(Boolean).join(', '),
       eventVenue: ev?.location || 'Pune',

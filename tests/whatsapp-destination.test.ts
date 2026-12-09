@@ -10,7 +10,7 @@
 // money path.
 
 import { describe, expect, it } from 'vitest';
-import { whatsappDestination } from '@/lib/whatsapp';
+import { greetingFirstName, whatsappDestination } from '@/lib/whatsapp';
 
 const BUYER = '9890122274';
 const ATTENDEE = '9876543210';
@@ -94,5 +94,51 @@ describe('when WhatsApp is switched off entirely', () => {
     expect(whatsappDestination({
       enabled: false, agentSale: true, optIn: true, typedPhone: ATTENDEE,
     })).toBeNull();
+  });
+});
+
+
+// And who the message greets.
+//
+// Same root cause as the destination: on an agent sale the order belongs to the VOLUNTEER who
+// paid, so anything read off that account is theirs and not the attendee's. Here it produced
+// "Hi Ravi" on a message going to Anjali — which is worse than no name at all, because it reads
+// as somebody else's ticket.
+describe('who the ticket message greets', () => {
+  it('uses the attendee the agent typed in, not the volunteer who paid', () => {
+    expect(greetingFirstName('Anjali Menon', 'Ravi Kumar')).toBe('Anjali');
+  });
+
+  it('falls back to the profile of whoever paid, on an ordinary sale', () => {
+    // No attendee: a public buyer paying for themselves.
+    expect(greetingFirstName(null, 'Ravi Kumar')).toBe('Ravi');
+    expect(greetingFirstName(undefined, 'Ravi Kumar')).toBe('Ravi');
+  });
+
+  it('greets by FIRST name only', () => {
+    expect(greetingFirstName('Anjali Priya Menon', null)).toBe('Anjali');
+  });
+
+  it('says "there" rather than guessing, when nobody is named', () => {
+    // "Hi there" is fine. "Hi <wrong person>" is not, which is why there is no cleverer fallback.
+    expect(greetingFirstName(null, null)).toBe('there');
+    expect(greetingFirstName('', '')).toBe('there');
+    expect(greetingFirstName('   ', null)).toBe('there');
+  });
+
+  it('copes with the spacing people actually type at a desk', () => {
+    expect(greetingFirstName('  Anjali   Menon  ', null)).toBe('Anjali');
+  });
+
+  it('greets a NAMELESS agent sale as "there", never as the seller', () => {
+    // The name is optional at the desk, so this is a real path. server.ts does not read the
+    // payer's profile at all when the order carries an agent_email, so profileFullName arrives
+    // null here and the greeting degrades to "there" instead of naming the wrong person.
+    expect(greetingFirstName(null, null)).toBe('there');
+  });
+
+  it('still uses the payer profile for a PUBLIC sale with no name given', () => {
+    // Same function, opposite case: here the payer IS the attendee, so their name is correct.
+    expect(greetingFirstName('', 'Ravi Kumar')).toBe('Ravi');
   });
 });

@@ -3,13 +3,17 @@ import { useState, useEffect } from 'react';
 import { 
   Ticket, Loader2, ArrowLeft, Users, 
   PauseCircle, PlayCircle, IndianRupee, ShieldCheck, Search, Mail,
-  DoorOpen, UserCheck, UserX, CircleDashed, ScanLine, Gift, BadgePercent, Boxes, Check, TrendingUp
+  DoorOpen, UserCheck, UserX, CircleDashed, ScanLine, Gift, BadgePercent, Boxes, Check, TrendingUp,
+  Store
 } from 'lucide-react';
 import Link from 'next/link';
 import { useAlert } from '@/context/AlertContext';
 import { seatsInUse } from '@/lib/payments/seats';
 import { ATTENDANCE_LABEL, AttendanceState, admittedBy, attendancePercent, bookingAttendance, eventAttendance, type ScanLogRow } from '@/lib/payments/attendance';
 import { progressOf, seatRangeLabel } from '@/lib/payments/scan';
+// A volunteer who signed in by phone is stored as `<phone>@punerimallus.com`. This turns that
+// back into the number an organiser would recognise.
+import { gateIdentifierLabel } from '@/lib/payments/staff';
 import { ALL_TYPES, ledgerTypeCounts, matchesType } from '@/lib/payments/ledger';
 import CompPassIssuer from '@/components/admin/CompPassIssuer';
 import SalePhaseControl from '@/components/admin/SalePhaseControl';
@@ -281,6 +285,10 @@ export default function BoxOfficeDashboard() {
     const matchesSearch = !q
       || b.full_name?.toLowerCase().includes(q)
       || b.email?.toLowerCase().includes(q)
+      // By the volunteer who sold it, so "what did Raveena take tonight" is one search. Matches
+      // the stored address and the phone it reads as, since an organiser knows the number.
+      || b.soldByAgent?.toLowerCase().includes(q)
+      || gateIdentifierLabel(b.soldByAgent || '').toLowerCase().includes(q)
       // Searching by pass number is how you find one person at a busy gate.
       // Any seat, not just the number the pass is filed under: somebody at the gate reading out
       // REGULAR-055 is holding a group pass numbered REGULAR-053, and searching it has to find
@@ -544,6 +552,14 @@ export default function BoxOfficeDashboard() {
                           {booking.comp && (
                             <span className="mt-1.5 inline-flex items-center gap-1 text-[8px] font-black uppercase tracking-widest text-amber-400 border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 rounded-full">
                               <Gift size={8} /> Comp · {booking.comp.reason}
+                            </span>
+                          )}
+                          {/* Sold at a desk by a volunteer. The name above is the ATTENDEE, who
+                              turns up at the gate; this says who took the money, so the two are
+                              never confused for each other. */}
+                          {booking.soldByAgent && (
+                            <span className="mt-1.5 inline-flex items-center gap-1 text-[8px] font-black uppercase tracking-widest text-sky-400 border border-sky-500/30 bg-sky-500/10 px-2 py-0.5 rounded-full">
+                              <Store size={8} /> Sold by {gateIdentifierLabel(booking.soldByAgent)}
                             </span>
                           )}
                           {couponsOn(booking).map((code: string) => (

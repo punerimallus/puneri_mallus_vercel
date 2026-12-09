@@ -99,6 +99,29 @@ export function whatsappDestination(input: {
   return normalizeWhatsAppNumber(input.profilePhone);
 }
 
+/**
+ * The first name to greet in the ticket message.
+ *
+ * Precedence matters, and it is the whole point of this function. On an AGENT sale the order
+ * belongs to the volunteer who paid, so the profile name on it is THEIRS — greeting the
+ * attendee as "Hi Ravi" when they are Anjali is the giveaway that the wrong name was used.
+ * The name the agent typed at the desk wins.
+ *
+ * This is the only place a person's name appears in a delivered pass: the email takes no name
+ * at all, and the PDF identifies a pass by its category and number. So getting it right here
+ * gets it right everywhere.
+ *
+ * Falls back to "there", which reads as "Hi there" — a greeting with no name is fine, a
+ * greeting with the WRONG name is not.
+ */
+export function greetingFirstName(
+  attendeeName: string | null | undefined,
+  profileFullName: string | null | undefined,
+): string {
+  const source = String(attendeeName || profileFullName || '').trim();
+  return source.split(/\s+/)[0] || 'there';
+}
+
 /** "+91 98••• ••210" for showing back to the customer. */
 export function maskNumber(number: string | null | undefined): string {
   const d = String(number || '').replace(/[^\d]/g, '');

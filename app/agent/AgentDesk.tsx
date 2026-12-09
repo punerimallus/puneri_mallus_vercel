@@ -197,6 +197,10 @@ export default function AgentDesk({
       setNotice({ kind: 'bad', text: "Enter the attendee's email — their passes are sent there." });
       return;
     }
+    if (!name.trim()) {
+      setNotice({ kind: 'bad', text: "Enter the attendee's name — it goes in their message and on your sales list." });
+      return;
+    }
     if (typeof window === 'undefined' || !(window as unknown as { Razorpay?: unknown }).Razorpay) {
       setNotice({ kind: 'bad', text: 'The payment window has not loaded yet. Wait a moment and try again.' });
       return;
@@ -484,7 +488,7 @@ export default function AgentDesk({
             <button
               type="button"
               onClick={sell}
-              disabled={processing}
+              disabled={processing || !buyerEmail.trim() || !name.trim()}
               className="w-full bg-brandRed text-white py-5 rounded-2xl font-black uppercase tracking-widest text-xs active:scale-95 transition-all flex items-center justify-center gap-2 shadow-[0_0_30px_rgba(255,0,0,0.3)] disabled:opacity-60"
             >
               {processing

@@ -104,17 +104,48 @@ export async function GET(req: Request) {
 
       const grantByBooking = new Map((grants || []).map((g) => [String(g.booking_id), g]));
 
+      // Agent sales. The booking belongs to the VOLUNTEER who paid, so the profile name above is
+      // theirs — which is why this screen read "RAVEENA" next to the attendee's email address,
+      // naming the seller as the person holding the pass. The attendee the agent typed in is who
+      // actually turns up at the gate.
+      //
+      // Same override comps already use for guest_name, and it fails the same way: a database
+      // without the agent migration returns null here, the map is empty, and every booking keeps
+      // the name it had.
+      const { data: agentOrders } = await supabaseAdmin
+        .from('payment_orders')
+        .select('booking_id, agent_email, attendee_name, attendee_phone')
+        .eq('event_id', eventId)
+        .not('agent_email', 'is', null)
+        .not('booking_id', 'is', null)
+        .limit(5000);
+
+      const agentByBooking = new Map(
+        (agentOrders || []).map((o) => [String(o.booking_id), o as {
+          agent_email: string | null; attendee_name: string | null; attendee_phone: string | null;
+        }]),
+      );
+
       return NextResponse.json({
         // `held` is how many of this type's taken seats belong to a checkout still in progress
         // rather than to a sale. See heldByCategory above.
         categories: (categories || []).map((c) => ({ ...c, held: heldByCategory.get(String(c.id)) ?? 0 })),
         bookings: enrichedBookings.map((b) => {
           const grant = grantByBooking.get(String(b.id));
+          const agent = agentByBooking.get(String(b.id));
           return {
             ...b,
             scans: scansByBooking[String(b.id)] || [],
+            // The attendee holds the pass; the volunteer who sold it is carried separately so the
+            // screen can say who took the money without pretending they are the guest.
+            ...(agent ? {
+              full_name: agent.attendee_name || b.full_name,
+              phone: agent.attendee_phone || b.phone,
+              soldByAgent: agent.agent_email,
+            } : {}),
             // Comps have no profile and no payment, so without this they read as "Guest
             // Checkout" with a blank reference — indistinguishable from a broken sale.
+            // Last, because a comp is never an agent sale.
             ...(grant ? { full_name: grant.guest_name, comp: grant } : {}),
           };
         }),

@@ -338,9 +338,18 @@ export async function POST(req: Request) {
         if (!receiptEmail) {
           throw new PaymentInputError("Enter the attendee's email address — their passes are sent there.");
         }
+        // Required, not optional. The name is the only thing that tells one walk-up from
+        // another on the agent's own sales list, and it is what the WhatsApp message greets —
+        // without it the attendee is messaged as "Hi there" while the volunteer has no way to
+        // answer "which Anjali was that" at a desk with a queue.
+        const attendeeName = text(agentRequest?.name, 120);
+        if (!attendeeName) {
+          throw new PaymentInputError("Enter the attendee's name — it goes on your sales list and in their message.");
+        }
+
         agentFields = {
           agent_email: agent?.email || (user.email ?? ''),
-          attendee_name: text(agentRequest?.name, 120),
+          attendee_name: attendeeName,
           attendee_phone: text(agentRequest?.phone, 20),
         };
       } else {
