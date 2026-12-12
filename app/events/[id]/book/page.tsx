@@ -1,6 +1,6 @@
 "use client";
 import { useState, useEffect, useMemo, useRef, use } from 'react';
-import { Mail, ArrowRight, Minus, Plus, Loader2, Ticket, Calendar, Clock, MapPin, Sparkles, Star, ShieldCheck, TrendingUp, ChevronRight, Hourglass, Phone, MessageSquare, Crown, AlarmClock, Info, Boxes, BadgePercent, Gift, X, Check } from 'lucide-react';
+import { ArrowRight, Minus, Plus, Loader2, Ticket, Calendar, Clock, MapPin, Sparkles, Star, TrendingUp, ChevronRight, Hourglass, Phone, MessageSquare, Crown, AlarmClock, Info, Boxes, BadgePercent, Gift, X, Check } from 'lucide-react';
 import { useAlert } from '@/context/AlertContext';
 import { createBrowserClient } from '@supabase/ssr';
 import { useRouter } from 'next/navigation';
@@ -9,6 +9,7 @@ import { seatsLeft } from '@/lib/payments/seats';
 import ReferralBadge from '@/components/ReferralBadge';
 import { trackPurchase } from '@/components/MetaPixel';
 import CouponWin from '@/components/CouponWin';
+import { EmailGate, TermsGate } from '@/components/BookingGates';
 import MyTickets from '@/components/MyTickets';
 import { maskNumber, normalizeWhatsAppNumber } from '@/lib/whatsapp';
 import { salesStatus } from '@/lib/events/sales';
@@ -18,9 +19,8 @@ import { friendlyError } from '@/lib/user-errors';
 import VenueMap, { type MapZone } from '@/components/VenueMap';
 import VenuePanel from '@/components/VenuePanel';
 import { emptyLayout, normalizeLayout, normalizeZone, zoneColor, type VenueLayout } from '@/lib/events/venue-layout';
-import { TERMS, termsNumber } from '@/lib/events/terms';
 import { PHASE_NOTICE, alertCssVars, phaseAlert, phaseAlertStyle, saleHeadline } from '@/lib/events/sale-phase';
-import { HELP_NOTE, SUPPORT_PHONE, SUPPORT_TEL_HREF, SUPPORT_WHATSAPP_HREF, VIP_ENQUIRY } from '@/lib/events/support';
+import { SUPPORT_TEL_HREF, SUPPORT_WHATSAPP_HREF, VIP_ENQUIRY } from '@/lib/events/support';
 import { onSale, sortForSale } from '@/lib/events/catalogue';
 import { descriptionBullets } from '@/lib/events/description';
 import { publiclyListed } from '@/lib/payments/comp';
@@ -30,10 +30,16 @@ import { perSeatPrice, bundleSaving } from '@/lib/payments/bundles';
 /** Roughly the height of the fixed navbar, so a step heading is not scrolled under it. */
 const NAVBAR_CLEARANCE = 116;
 
-/** 0 = terms, 1 = where to send them, 2 = which passes. */
-const STEP_TERMS = 0;
-const STEP_EMAIL = 1;
-const STEP_PASSES = 2;
+/**
+ * The two compulsory gates, in order: accept the terms, then say where the passes go.
+ *
+ * They are popups rather than steps in a wizard (see components/BookingGates.tsx). The passes
+ * themselves are the page — the terms sit on top of it on arrival, and the address is asked for
+ * at the moment of payment, when it is obviously relevant.
+ *
+ * Neither can be skipped. There is no path to the prices that misses the terms, and no path to
+ * Razorpay that misses the address.
+ */
 
 export default function EventBookingPage({ params }: { params: Promise<{ id: string }> }) {
   const { id: eventId } = use(params);
@@ -46,10 +52,16 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
   const MIN_REDEEM_THRESHOLD = 50;
 
   const [email, setEmail] = useState('');
-  const [step, setStep] = useState(STEP_TERMS);
-  // Ticked the box on the terms screen. Kept in state rather than storage on purpose: the
-  // terms are the first thing anyone sees, every time, which is the point of putting them there.
-  const [termsAgreed, setTermsAgreed] = useState(false);
+  /**
+   * The terms popup, open on arrival every time.
+   *
+   * Deliberately state and not storage: the terms are the first thing anyone sees on every
+   * visit, which is the whole point of having a gate. Remembering the acceptance would turn it
+   * into a one-off that most buyers never actually see.
+   */
+  const [termsOpen, setTermsOpen] = useState(true);
+  /** The delivery-address popup, opened by Pay and closed only by giving one or backing out. */
+  const [emailOpen, setEmailOpen] = useState(false);
   const [categories, setCategories] = useState<any[]>([]);
   const [eventData, setEventData] = useState<any>(null);
   // The event exists but is not on sale yet (scheduled), or has been taken down. Distinct from
@@ -163,6 +175,17 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
           // code from its own HttpOnly cookie, and a visitor who never scanned anything simply
           // gets { claimed: false }.
           fetch('/api/referrals/claim', { method: 'POST' }).catch(() => undefined);
+
+          // Pre-fill the delivery address, so a signed-in buyer confirms it with one tap
+          // instead of typing it on a phone at the moment of payment.
+          //
+          // Only a REAL address. Members who sign in by phone are stored as
+          // `<phone>@punerimallus.com`, which is an identifier and not a mailbox — pre-filling
+          // that would post somebody's passes into a void and they would never know.
+          const accountEmail = String(user.email || '').trim().toLowerCase();
+          if (accountEmail && !/^\d{10}@punerimallus\.com$/.test(accountEmail)) {
+            setEmail((current) => current || accountEmail);
+          }
 
           const { data: profile } = await supabase
             .from('profiles')
@@ -425,13 +448,13 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
   };
 
   /**
-   * Every step starts at the top of itself.
+   * Land on the passes the moment the terms are accepted.
    *
-   * The terms are a long read, so by the time somebody presses Accept they are scrolled most of
-   * a screen down. React swaps in the next step but the scroll position is not part of that, so
-   * they landed in the middle of the email field — or below it — and had to scroll back up to
-   * find what they were being asked for. Two scrollers can be out of position: the pane inside
-   * the card (desktop) and the page itself (phone), so both are reset.
+   * The terms now scroll inside their own popup, so the PAGE behind can be anywhere — wherever
+   * the buyer left it before the sheet opened, which on a phone is often halfway down the
+   * poster. Closing the sheet would drop them there rather than on the prices they just agreed
+   * to go and look at. Two scrollers can be out of position, the pane inside the card (desktop)
+   * and the page itself (phone), so both are reset.
    *
    * Skipped on first render: arriving at the page should not yank it anywhere.
    */
@@ -449,7 +472,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
     if (!column) return;
     const top = column.getBoundingClientRect().top + window.scrollY - NAVBAR_CLEARANCE;
     window.scrollTo({ top: Math.max(0, top), behavior: 'instant' as ScrollBehavior });
-  }, [step]);
+  }, [termsOpen]);
 
   // Counts the hold down once per second while a checkout is open.
   useEffect(() => {
@@ -544,7 +567,12 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [appliedCode, couponStale, cartSignature, eventId]);
 
-  const processPayment = async () => {
+  /**
+   * `deliveryEmail` is passed in rather than read from state: it arrives from the popup that
+   * just collected it, and a setState from that same tick is not guaranteed to be visible here.
+   * Reading the state would mean paying with the PREVIOUS address, or none at all.
+   */
+  const processPayment = async (deliveryEmail: string) => {
     if (processing) return;
     setProcessing(true);
     try {
@@ -558,7 +586,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
           couponCode: coupon?.code ?? null,
           eventId,
           pointsToRedeem,
-          email,
+          email: deliveryEmail,
           whatsappOptIn: whatsappAvailable && whatsappOptIn,
         })
       });
@@ -578,7 +606,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
         description: eventData?.title || `Event Passes`,
         order_id: orderData.id,
         theme: { color: "#FF0000" },
-        prefill: { email },
+        prefill: { email: deliveryEmail },
         handler: async function (response: any) {
           handled = true;
           try {
@@ -874,107 +902,13 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
             {/* empty:hidden because MyTickets renders null for anyone with no bookings - which is
                 most first-time buyers - and the wrapper's own margin would otherwise leave 32px
                 of dead space under the phase banner on every step but the first. */}
-            {step !== STEP_TERMS && (
+            {!termsOpen && (
               <div className="max-w-md mx-auto mb-8 empty:hidden">
                 <MyTickets limit={3} highlightEventId={eventId} heading="Your recent tickets" />
               </div>
             )}
 
-            {step === STEP_TERMS ? (
-              <form
-                className="space-y-7 max-w-md mx-auto"
-                onSubmit={(e) => { e.preventDefault(); if (termsAgreed) setStep(STEP_EMAIL); }}
-              >
-                <div className="text-center space-y-3">
-                  <ShieldCheck className="mx-auto text-brandRed" size={26} />
-                  <h2 className="text-xl font-black uppercase tracking-widest text-white">Terms &amp; Conditions</h2>
-                  <p className="text-[11px] text-zinc-500 font-semibold leading-relaxed px-2">
-                    Please read these before you book. They are printed on your pass too.
-                  </p>
-                </div>
-
-                {/* A contained, scrolling box on a desktop, where the whole list is one glance.
-                    On a phone it flows instead and the page scrolls: a scroll area inside a
-                    scroll area is miserable to use with a thumb, and for a legal gate making
-                    someone pass the clauses on the way to the button is the right shape anyway. */}
-                <ol className="sm:max-h-[52vh] sm:overflow-y-auto custom-scrollbar space-y-3.5 rounded-2xl border border-white/10 bg-black/50 p-4 sm:p-5 shadow-inner">
-                  {TERMS.map((term, i) => (
-                    <li key={i} className="flex gap-3 text-[11.5px] leading-relaxed text-zinc-300 font-medium">
-                      <span className="shrink-0 font-black text-brandRed tabular-nums">{termsNumber(i)}</span>
-                      <span>{term}</span>
-                    </li>
-                  ))}
-                </ol>
-
-                <label className="flex items-start gap-3 cursor-pointer rounded-2xl border border-white/10 bg-white/[0.03] p-4 hover:border-white/25 transition-all">
-                  <input
-                    type="checkbox"
-                    className="mt-0.5 accent-brandRed w-4 h-4 shrink-0"
-                    checked={termsAgreed}
-                    onChange={(e) => setTermsAgreed(e.target.checked)}
-                  />
-                  <span className="text-[11px] font-bold tracking-wide text-zinc-300 leading-snug">
-                    I have read and accept the terms and conditions above.
-                  </span>
-                </label>
-
-                <button
-                  type="submit"
-                  disabled={!termsAgreed}
-                  className={`w-full py-5 font-black uppercase tracking-[0.2em] rounded-2xl flex justify-center items-center gap-3 transition-all duration-300 text-xs ${termsAgreed ? 'bg-brandRed text-white shadow-[0_0_30px_rgba(255,0,0,0.3)] hover:shadow-[0_0_50px_rgba(255,0,0,0.5)] active:scale-95' : 'bg-white/5 text-zinc-600 border border-white/5 cursor-not-allowed'}`}
-                >
-                  Accept &amp; Continue <ArrowRight size={16} />
-                </button>
-
-                {/* On the first screen, because this is where someone who is about to get stuck
-                    still is. Links out rather than printing the number: the contact page takes a
-                    written query, which is what a problem actually needs. */}
-                <div className="rounded-2xl border border-white/10 bg-black/40 p-4 text-center">
-                  <p className="text-[10px] font-black uppercase tracking-widest text-zinc-300">{HELP_NOTE.title}</p>
-                  <p className="text-[11px] text-zinc-500 font-medium leading-relaxed mt-1.5">{HELP_NOTE.body}</p>
-                  <div className="mt-3 flex flex-wrap items-center justify-center gap-2">
-                    <a
-                      href="/contact"
-                      className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-white border border-white/15 bg-white/5 rounded-xl px-3.5 py-2.5 hover:bg-white hover:text-black transition-all"
-                    >
-                      <MessageSquare size={12} /> Contact page
-                    </a>
-                    <a
-                      href={SUPPORT_TEL_HREF}
-                      className="inline-flex items-center gap-1.5 text-[10px] font-black uppercase tracking-widest text-brandRed border border-brandRed/30 bg-brandRed/10 rounded-xl px-3.5 py-2.5 hover:bg-brandRed hover:text-white transition-all"
-                    >
-                      <Phone size={12} /> {SUPPORT_PHONE}
-                    </a>
-                  </div>
-                </div>
-              </form>
-            ) : step === STEP_EMAIL ? (
-              <form
-                className="space-y-10 mt-8 max-w-md mx-auto"
-                onSubmit={(e) => { e.preventDefault(); if (email.includes('@')) setStep(STEP_PASSES); }}
-              >
-                <div className="text-center space-y-3">
-                  <h2 className="text-xl font-black uppercase tracking-widest text-white">Digital Delivery</h2>
-                  <p className="text-xs text-zinc-500 font-semibold leading-relaxed px-4">Your digital PDF passes and payment receipt will be securely dispatched to this address.</p>
-                </div>
-
-                <div className="relative group">
-                  <Mail className="absolute left-5 top-1/2 -translate-y-1/2 text-zinc-500 group-focus-within:text-brandRed transition-colors" size={18} />
-                  <input
-                    type="email" placeholder="ENTER YOUR EMAIL"
-                    value={email} onChange={e => setEmail(e.target.value)}
-                    className="w-full bg-black/60 border border-white/10 p-5 pl-14 rounded-2xl text-sm font-bold outline-none focus:border-brandRed focus:ring-1 focus:ring-brandRed/50 transition-all text-white uppercase tracking-widest shadow-inner placeholder:text-zinc-700"
-                  />
-                </div>
-
-                <button
-                  type="submit" disabled={!email.includes('@')}
-                  className={`w-full py-5 font-black uppercase tracking-[0.2em] rounded-2xl flex justify-center items-center gap-3 transition-all duration-300 text-xs ${email.includes('@') ? 'bg-brandRed text-white shadow-[0_0_30px_rgba(255,0,0,0.3)] hover:shadow-[0_0_50px_rgba(255,0,0,0.5)] active:scale-95' : 'bg-white/5 text-zinc-600 border border-white/5 cursor-not-allowed'}`}
-                >
-                  Choose Your Category <ArrowRight size={16} />
-                </button>
-              </form>
-            ) : (
+            {(
               <div className="space-y-4">
                 {/* Why buying today is cheaper than buying next week. Placed before the prices,
                     so it is read as context for them rather than as an excuse afterwards. */}
@@ -1204,7 +1138,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
           </div>
 
           {/* Checkout bar: sits below the pass list instead of floating over it, so it can grow (points, WhatsApp, price breakdown) without hiding anything */}
-          {step === STEP_PASSES && seatsInCart > 0 && (
+          {seatsInCart > 0 && (
             <div className="shrink-0 bg-zinc-950/95 backdrop-blur-2xl border-t border-white/10 p-5 sm:p-6 md:rounded-br-[40px] shadow-[0_-10px_40px_rgba(0,0,0,0.5)]">
 
               {/* 🔥 THRESHOLD-LOCKED REDEMPTION TOGGLE */}
@@ -1358,7 +1292,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
                   "Proceed to Pay" at this weight and tracking needs ~195px and the price needs
                   ~110px, against ~262px of usable width. So the label drops to "Pay" on the
                   narrowest screens rather than wrapping the button into two lines. */}
-              <button onClick={processPayment} disabled={processing || salesClosed} className="w-full bg-brandRed text-white py-4 sm:py-5 rounded-2xl font-black uppercase tracking-widest flex justify-between items-center gap-3 px-4 sm:px-6 disabled:opacity-50 text-xs shadow-[0_0_40px_rgba(255,0,0,0.3)] hover:shadow-[0_0_60px_rgba(255,0,0,0.5)] transition-all active:scale-[0.98]">
+              <button onClick={() => setEmailOpen(true)} disabled={processing || salesClosed} className="w-full bg-brandRed text-white py-4 sm:py-5 rounded-2xl font-black uppercase tracking-widest flex justify-between items-center gap-3 px-4 sm:px-6 disabled:opacity-50 text-xs shadow-[0_0_40px_rgba(255,0,0,0.3)] hover:shadow-[0_0_60px_rgba(255,0,0,0.5)] transition-all active:scale-[0.98]">
                 {processing ? <Loader2 className="animate-spin mx-auto" /> : (
                   <>
                     <div className="min-w-0 flex flex-col items-start text-left">
@@ -1380,6 +1314,26 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
       </div>
       )}
 
+      {/* Gate 1. Open on arrival, every visit. The passes are behind it and cannot be reached
+          until it is accepted — there is no dismiss and no backdrop click. */}
+      {termsOpen && <TermsGate onAccept={() => setTermsOpen(false)} />}
+
+      {/* Gate 2. The only route to Razorpay: the Pay button opens this, and only a valid
+          address gets through it. Pre-filled when we already know a real one, so most buyers
+          confirm with one tap. */}
+      {emailOpen && <EmailGate
+        initial={email}
+        busy={processing}
+        passCount={seatsInCart}
+        amountLabel={formatRupees(chargePaise / 100).replace('Rs. ', '₹')}
+        onCancel={() => setEmailOpen(false)}
+        onConfirm={(chosen) => {
+          setEmail(chosen);
+          setEmailOpen(false);
+          void processPayment(chosen);
+        }}
+      />}
+
       {/* The firecrackers when a coupon lands. Fixed, pointer-events-none, and it unmounts
           itself, so it can never end up sitting on top of the Pay button. */}
       <CouponWin
@@ -1398,7 +1352,7 @@ export default function EventBookingPage({ params }: { params: Promise<{ id: str
         zones={mapZones}
         activeId={activeCategory}
         // Picking from the plan only works once the pass list is on screen to scroll to.
-        onPick={step === STEP_PASSES ? pickZone : undefined}
+        onPick={pickZone}
       />
     </div>
   );
