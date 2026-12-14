@@ -6,8 +6,11 @@
 // sentence rather than a raised Postgres exception.
 
 import { describe, expect, it } from 'vitest';
-import { ACCESS_PASS, MAX_COMP_PASSES, checkCompDeletable, checkCompRequest, compAdmits, compPhone, compReservationId, isAccessPass, isCompReservation, publiclyListed, type CompCategory } from '@/lib/payments/comp';
-import { PaymentInputError } from '@/lib/payments/types';
+import { ACCESS_PASS, GHOST_EMAIL_DOMAIN, MAX_COMP_PASSES, checkCompDeletable, checkCompRequest, compAdmits, compDeliveryMessage, compIdentityOf, compPhone, compReservationId, isAccessPass, isCompReservation, phoneGhostEmail, publiclyListed, type CompCategory } from '@/lib/payments/comp';
+import { normalizeWhatsAppNumber } from '@/lib/whatsapp';
+import { PaymentInputError, type Allocation, type PaymentOrder } from '@/lib/payments/types';
+import { buildIssuedTickets } from '@/lib/payments/fulfil';
+import { passPriceLookup } from '@/lib/payments/pricing';
 
 const CATS: CompCategory[] = [
   { id: 'gen', name: 'GENERAL', prefix: 'GEN-', price: 500, capacity: 100, active: true },
@@ -84,6 +87,60 @@ describe('the phone number', () => {
 
   it('is optional', () => {
     expect(ask({ guestPhone: undefined }).guestPhone).toBeNull();
+  });
+
+  // The handover the comp route depends on. compPhone yields a BARE ten-digit number and the
+  // WhatsApp API wants a country code, so the route runs the one through the other. If either
+  // side ever changes shape, a VIP's passes stop going out and nothing else fails.
+  it('survives the handover to WhatsApp', () => {
+    expect(normalizeWhatsAppNumber(compPhone('8669865623'))).toBe('918669865623');
+    expect(normalizeWhatsAppNumber(compPhone('+91 86698 65623'))).toBe('918669865623');
+    expect(normalizeWhatsAppNumber(compPhone('91-8669865623'))).toBe('918669865623');
+  });
+
+  it('cannot turn a rejected number into a destination', () => {
+    for (const bad of ['', '1234567890', '86698656', 'not a phone']) {
+      expect(normalizeWhatsAppNumber(compPhone(bad))).toBeNull();
+    }
+  });
+});
+
+describe('what the admin is told after issuing', () => {
+  const base = { passes: 2, email: 'vip@example.com', emailStatus: 'SENT', whatsappStatus: 'SKIPPED' };
+
+  it('names both deliveries when both worked', () => {
+    const said = compDeliveryMessage({ ...base, whatsappStatus: 'SENT' });
+    expect(said.text).toContain('emailed to vip@example.com');
+    expect(said.text).toContain('sent on WhatsApp');
+    expect(said.tone).toBe('success');
+  });
+
+  it('does not mention WhatsApp when no number was given', () => {
+    const said = compDeliveryMessage(base);
+    expect(said.text).not.toMatch(/whatsapp/i);
+    expect(said.tone).toBe('success');
+  });
+
+  it('says WhatsApp failed without calling the whole grant a failure', () => {
+    const said = compDeliveryMessage({ ...base, whatsappStatus: 'FAILED' });
+    expect(said.text).toContain('emailed to vip@example.com');
+    expect(said.text).toMatch(/WhatsApp did not go through/);
+    expect(said.tone).toBe('info');
+  });
+
+  // The one wording this must never produce: a cheerful "passes issued" over a guest who got
+  // nothing. The email is the delivery that matters, so it is reported before anything else.
+  it('leads with the email when the email failed, whatever WhatsApp did', () => {
+    for (const whatsappStatus of ['SENT', 'FAILED', 'SKIPPED']) {
+      const said = compDeliveryMessage({ ...base, emailStatus: 'FAILED', whatsappStatus });
+      expect(said.text).toContain('the email did not send');
+      expect(said.tone).toBe('info');
+    }
+  });
+
+  it('counts one pass as a pass', () => {
+    expect(compDeliveryMessage({ ...base, passes: 1 }).text).toMatch(/^1 pass /);
+    expect(compDeliveryMessage({ ...base, passes: 2 }).text).toMatch(/^2 passes /);
   });
 });
 
@@ -314,5 +371,165 @@ describe('isCompReservation', () => {
   it('is not fooled by a reservation that merely mentions comp', () => {
     expect(isCompReservation('not_comp_abc')).toBe(false);
     expect(isCompReservation('COMP_abc')).toBe(false);
+  });
+});
+
+/**
+ * Who an account is allowed to claim to be.
+ *
+ * This is the security boundary of the whole comp-claiming feature. Attaching a booking to an
+ * account hands over a real, scannable pass, so the only thing it may read is the credential
+ * the person actually signed in with — never a field they can type into their own profile.
+ */
+describe('proving who a signed-in account belongs to', () => {
+  it('reads the phone out of a phone account credential', () => {
+    expect(compIdentityOf('8669865623@punerimallus.com')).toEqual({ phone: '8669865623', email: null });
+  });
+
+  it('is case and whitespace insensitive, as a credential may be stored either way', () => {
+    expect(compIdentityOf('  8669865623@PUNERIMALLUS.COM ').phone).toBe('8669865623');
+  });
+
+  it('treats an ordinary address as an email and never as a phone', () => {
+    expect(compIdentityOf('vip@gmail.com')).toEqual({ phone: null, email: 'vip@gmail.com' });
+  });
+
+  // Our own staff addresses live on this domain. Reading "admin" as a phone number, or letting
+  // a colleague's credential match a grant, is exactly the confusion the mobile shape prevents.
+  it('does not mistake a staff address on our own domain for a phone account', () => {
+    expect(compIdentityOf('admin@punerimallus.com').phone).toBeNull();
+    expect(compIdentityOf('hello@punerimallus.com').phone).toBeNull();
+    expect(compIdentityOf('admin@punerimallus.com').email).toBe('admin@punerimallus.com');
+  });
+
+  it('refuses anything that is not a real mobile in the local part', () => {
+    // Landline-shaped, too short, too long, and a leading digit no Indian mobile starts with.
+    for (const bad of ['1234567890@punerimallus.com', '866986562@punerimallus.com', '86698656231@punerimallus.com']) {
+      expect(compIdentityOf(bad).phone).toBeNull();
+    }
+  });
+
+  // The attack this exists to stop: a lookalike domain, or our domain tacked onto the end of
+  // something else, must not be read as proof of a number.
+  it('cannot be fooled by a lookalike or a suffix', () => {
+    for (const bad of [
+      '8669865623@punerimallus.com.evil.com',
+      '8669865623@notpunerimallus.com',
+      'x8669865623@punerimallus.com',
+      '8669865623@punerimallusXcom',
+    ]) {
+      expect(compIdentityOf(bad).phone).toBeNull();
+    }
+  });
+
+  it('proves nothing when there is no credential', () => {
+    expect(compIdentityOf(null)).toEqual({ phone: null, email: null });
+    expect(compIdentityOf('')).toEqual({ phone: null, email: null });
+    expect(compIdentityOf('   ')).toEqual({ phone: null, email: null });
+  });
+
+  // One identity, never two. A claim matches on the phone OR the address, and an account that
+  // appeared to prove both could claim grants belonging to two different people.
+  it('never proves both at once', () => {
+    for (const e of ['8669865623@punerimallus.com', 'vip@gmail.com', 'admin@punerimallus.com', '']) {
+      const id = compIdentityOf(e);
+      expect(id.phone && id.email).toBeFalsy();
+    }
+  });
+});
+
+describe('the address a phone account has', () => {
+  it('builds the credential from a number however it was typed', () => {
+    expect(phoneGhostEmail('8669865623')).toBe('8669865623@punerimallus.com');
+    expect(phoneGhostEmail('+91 86698 65623')).toBe('8669865623@punerimallus.com');
+    expect(phoneGhostEmail('91-8669865623')).toBe('8669865623@punerimallus.com');
+  });
+
+  it('is null for a number we would not message either', () => {
+    for (const bad of ['', null, '1234567890', '86698656']) {
+      expect(phoneGhostEmail(bad)).toBeNull();
+    }
+  });
+
+  // Keeps the hand-written regex in compIdentityOf in step with GHOST_EMAIL_DOMAIN. If either
+  // side drifts, every phone guest silently stops being able to claim their passes.
+  it('round-trips through the identity check', () => {
+    const built = phoneGhostEmail('8669865623');
+    expect(built).toContain(`@${GHOST_EMAIL_DOMAIN}`);
+    expect(compIdentityOf(built).phone).toBe('8669865623');
+  });
+
+  // The pair the comp route relies on: what is STORED on the grant and what is PROVEN at login
+  // have to be the same string, or nothing ever matches.
+  it('agrees with what the grant stores', () => {
+    const typed = '+91 86698 65623';
+    expect(compIdentityOf(phoneGhostEmail(typed)).phone).toBe(compPhone(typed));
+  });
+});
+
+/**
+ * A given pass has to SAY it was given.
+ *
+ * Costing nothing and being marked free are different things, and the app keys off the mark,
+ * not the price. A comp carried `unitPrice: 0` but no flag, and was therefore read as a
+ * purchase everywhere the flag is what gets checked — which is everywhere that matters.
+ */
+describe('a complimentary pass is marked as one', () => {
+  const comp = (qty = 2) => ask({ items: { vip: qty } });
+
+  it('marks the cart line free, not merely free of charge', () => {
+    const line = comp().lines[0];
+    expect(line.unitPrice).toBe(0);
+    expect(line.free).toBe(true);
+  });
+
+  it('carries the mark onto every issued pass', () => {
+    const { lines } = comp(3);
+    const allocated: Allocation[] = [{ categoryId: 'vip', qty: 3, numbers: [1, 2, 3], endSold: 3 }];
+    const tickets = buildIssuedTickets({ cart: lines, allocated_tickets: allocated } as unknown as PaymentOrder, allocated);
+
+    expect(tickets).toHaveLength(3);
+    for (const t of tickets) expect(t.free).toBe(true);
+  });
+
+  // The green chip on the PDF reads "COMPLIMENTARY - <code>" when a coupon gave the pass. A
+  // comp has no coupon, so it must read plain COMPLIMENTARY rather than trailing an "undefined".
+  it('names no coupon, because no coupon gave it', () => {
+    const { lines } = comp(1);
+    const allocated: Allocation[] = [{ categoryId: 'vip', qty: 1, numbers: [1], endSold: 1 }];
+    const [t] = buildIssuedTickets({ cart: lines, allocated_tickets: allocated } as unknown as PaymentOrder, allocated);
+    expect(t.couponCode).toBeUndefined();
+  });
+
+  // Was: the PDF is rebuilt from the booking, which has no cart, so the category price was
+  // looked up again and a guest's free pass printed at ₹2,000.
+  it('prices at zero even when the category price is looked up again', () => {
+    const { lines } = comp(1);
+    const allocated: Allocation[] = [{ categoryId: 'vip', qty: 1, numbers: [1], endSold: 1 }];
+    const [t] = buildIssuedTickets({ cart: lines, allocated_tickets: allocated } as unknown as PaymentOrder, allocated);
+
+    // No cart at all, exactly as resendBooking rebuilds it, with the event's own prices behind.
+    const price = passPriceLookup(null, [{ id: 'vip', name: 'VIP', price: 2000 }]);
+    expect(price(t)).toBe(0);
+  });
+
+  // Was: comps claimed into a guest's account ate their seven-pass purchase allowance, a
+  // refusal the database would never have made — comp seats are held against no account.
+  it('does not count against what the guest may still buy', () => {
+    const { lines } = comp(5);
+    const allocated: Allocation[] = [{ categoryId: 'vip', qty: 5, numbers: [1, 2, 3, 4, 5], endSold: 5 }];
+    const tickets = buildIssuedTickets({ cart: lines, allocated_tickets: allocated } as unknown as PaymentOrder, allocated);
+
+    // The predicate the order route counts with.
+    const previouslyBought = tickets.filter((t) => t.free !== true && t.group !== true).length;
+    expect(previouslyBought).toBe(0);
+  });
+
+  it('still takes real seats, which is the part that must not change', () => {
+    const c = comp(5);
+    expect(c.passes).toBe(5);
+    expect(compAdmits(c.lines)).toBe(5);
+    // Face value is what the seats WOULD have sold for, and is unaffected by the free mark.
+    expect(c.faceValue).toBe(5 * 2000);
   });
 });

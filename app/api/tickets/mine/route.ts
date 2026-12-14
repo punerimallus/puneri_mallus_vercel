@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { listUserBookings } from '@/lib/payments/server';
+import { claimCompBookings } from '@/lib/payments/comp-claim';
 import { RATE_RULES, rateKey, rateLimit } from '@/lib/rate-limit';
 
 export const dynamic = 'force-dynamic';
@@ -20,6 +21,12 @@ export async function GET(req: Request) {
 
   const limit = Math.min(Math.max(Number(new URL(req.url).searchParams.get('limit')) || 50, 1), 100);
   try {
+    // Complimentary passes issued to this person's number or address before they had an
+    // account, or before they had signed in. Done HERE, in front of the listing, because this
+    // is the moment it matters: somebody has come looking for their tickets. It swallows its
+    // own failures, so a guest who has none — almost everyone — is unaffected either way.
+    await claimCompBookings({ id: user.id, email: user.email });
+
     return NextResponse.json({ bookings: await listUserBookings(user.id, limit) });
   } catch (e) {
     console.error('My tickets error:', e);

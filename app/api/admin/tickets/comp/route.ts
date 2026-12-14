@@ -4,7 +4,9 @@ import { checkAdminAccess } from '@/lib/admin';
 import { ACCESS_PASS, checkCompDeletable, checkCompRequest, compAdmits, compReservationId, isAccessPass, isCompReservation, type CompCategory } from '@/lib/payments/comp';
 import { buildIssuedTickets } from '@/lib/payments/fulfil';
 import { reservationMessage, voidTicketNumber } from '@/lib/payments/inventory';
-import { fulfilmentDeps, releaseReservation, reserveForCheckout, resendBooking, supabaseAdmin } from '@/lib/payments/server';
+import { fulfilmentDeps, getEventSnapshot, releaseReservation, reserveForCheckout, resendBooking, sendPassesOnWhatsApp, supabaseAdmin } from '@/lib/payments/server';
+import { normalizeWhatsAppNumber } from '@/lib/whatsapp';
+import { findCompGuestAccount } from '@/lib/payments/comp-claim';
 import { PaymentInputError, type PaymentOrder } from '@/lib/payments/types';
 import { MAX_TICKETS_PER_ACCOUNT } from '@/lib/payments/pricing';
 
@@ -15,6 +17,7 @@ export const dynamic = 'force-dynamic';
  *
  *   GET    ?eventId=...  the grants already issued for an event
  *   POST   { eventId, guestName, guestEmail, guestPhone, reason, note, items }
+ *          guestPhone is optional; given one, the passes also go out on WhatsApp
  *   DELETE { bookingId }  take a grant back: passes dead, seats returned, register row gone
  *
  * The seats come from the same reservation the public checkout uses, so a comp can never
@@ -149,12 +152,12 @@ export async function POST(req: Request) {
     // them (loadOwnedBooking matches on user_id) and the PDF in their inbox is all they have.
     // Note this is the BOOKING's owner only: the seats were reserved with no user, so a comp
     // still does not eat into what that account is allowed to buy.
-    const { data: profile } = await db
-      .from('profiles')
-      .select('id')
-      .ilike('email', clean.guestEmail)
-      .limit(1)
-      .maybeSingle();
+    //
+    // Matched on the email, then on the PHONE — which matters far more than it sounds, because
+    // 1,096 of the 1,111 accounts here were created by phone and carry no real address at all.
+    // The email alone reaches fifteen of them. A guest who has never signed in is found by
+    // neither, and claims the passes himself the moment he does.
+    const guestAccountId = await findCompGuestAccount({ email: clean.guestEmail, phone: clean.guestPhone });
 
     // --- The booking ----------------------------------------------------------------------
     // Same table and same shape as a sold booking, so the gate and the PDF need no special
@@ -164,7 +167,7 @@ export async function POST(req: Request) {
       .from('ticket_bookings')
       .insert({
         event_id: eventId,
-        user_id: profile?.id ?? null,
+        user_id: guestAccountId,
         email: clean.guestEmail,
         amount_paid: 0,
         razorpay_order_id: null,
@@ -215,6 +218,60 @@ export async function POST(req: Request) {
       error: e instanceof Error ? e.message : String(e),
     }));
 
+    // --- WhatsApp ---------------------------------------------------------------------------
+    // Only when a number was typed, and strictly AFTER the email. The email is the delivery we
+    // promise a guest; WhatsApp is the copy that is easy to produce at the door.
+    //
+    // The number is typed by an admin, same as a volunteer's desk sale, so the same rule
+    // applies: anything that is not a real Indian mobile means "no WhatsApp", never an error.
+    //
+    // EVERYTHING below is inside its own try blocks, and that is not defensive habit. The
+    // handler's catch releases the reservation — and by this point the seats are confirmed, the
+    // passes are issued, the booking exists and the email has already gone out. Letting a failed
+    // courtesy message reach that catch would delete a guest's seats after telling them they
+    // have passes. Nothing to do with WhatsApp may throw past here.
+    const whatsappTo = normalizeWhatsAppNumber(clean.guestPhone);
+    let whatsapp: { status: 'SENT' | 'FAILED' | 'SKIPPED'; messageId?: string; error?: string } = {
+      status: 'SKIPPED',
+      error: 'No phone number given',
+    };
+
+    if (whatsappTo) {
+      try {
+        whatsapp = await sendPassesOnWhatsApp({
+          to: whatsappTo,
+          bookingId,
+          // The GUEST, never the admin who issued it. This is the only place a person's name
+          // appears in a delivered pass, so a comp greeted by the issuer's name would be wrong
+          // in the one message the guest actually reads.
+          name: clean.guestName,
+          event: await getEventSnapshot(eventId),
+          ref: `comp:${bookingId.split('-')[0]}`,
+        });
+      } catch (e) {
+        whatsapp = { status: 'FAILED', error: e instanceof Error ? e.message : String(e) };
+      }
+
+      // Recorded on the register so the box office can answer "did the VIP actually get it?".
+      // A failure to WRITE this is logged, never raised: the passes exist and have gone out, and
+      // losing them over a bookkeeping column is the worse outcome. A database that has not had
+      // 20261214_comp_whatsapp.sql run yet lands here, and is otherwise unaffected.
+      try {
+        const { error: waError } = await db
+          .from('comp_ticket_grants')
+          .update({
+            whatsapp_to: whatsappTo,
+            whatsapp_status: whatsapp.status,
+            whatsapp_message_id: whatsapp.messageId ?? null,
+            whatsapp_error: whatsapp.status === 'SENT' ? null : (whatsapp.error || '').slice(0, 500) || null,
+          })
+          .eq('booking_id', bookingId);
+        if (waError) console.error('[comp] whatsapp status not recorded:', waError.message);
+      } catch (e) {
+        console.error('[comp] whatsapp status not recorded:', e instanceof Error ? e.message : e);
+      }
+    }
+
     return NextResponse.json({
       success: true,
       bookingId,
@@ -223,8 +280,9 @@ export async function POST(req: Request) {
       admits: compAdmits(clean.lines),
       faceValue: clean.faceValue,
       delivery: delivery.status,
+      whatsapp: whatsapp.status,
       registered: !grantError,
-      linkedToAccount: !!profile?.id,
+      linkedToAccount: !!guestAccountId,
     });
   } catch (e) {
     // Give the seats straight back. Without this a failed grant holds stock for fifteen

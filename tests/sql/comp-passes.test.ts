@@ -16,6 +16,7 @@ import type { Allocation, PaymentOrder } from '@/lib/payments/types';
 const MIGRATIONS = join(import.meta.dirname ?? __dirname, '..', '..', 'supabase', 'migrations');
 const sql = () => readFileSync(join(MIGRATIONS, '20261106_comp_passes.sql'), 'utf8');
 const accessPassSql = () => readFileSync(join(MIGRATIONS, '20261107_access_pass.sql'), 'utf8');
+const whatsappSql = () => readFileSync(join(MIGRATIONS, '20261214_comp_whatsapp.sql'), 'utf8');
 
 let f: Fixture;
 
@@ -23,6 +24,7 @@ beforeEach(async () => {
   f = await freshDb();
   await f.db.exec(sql());
   await f.db.exec(accessPassSql());
+  await f.db.exec(whatsappSql());
 });
 
 afterEach(async () => {
@@ -307,5 +309,171 @@ describe('the access-pass migration', () => {
     await f.db.query(`select confirm_order_inventory($1)`, ['comp_ap1']);
     expect(await f.fails(`select reserve_order_inventory('comp_ap2', null, $1::jsonb, 0, 900, 7, 2)`, [items([[cat, 1]])]))
       .toMatch(/SOLD_OUT/);
+  });
+});
+
+/**
+ * The WhatsApp copy of a comp.
+ *
+ * A comp is the one pass nobody paid for, which makes it the one nobody chases. If a sponsor's
+ * passes silently failed to send, the first anyone hears of it is at the door — so the outcome
+ * of the send is stored, not just attempted.
+ */
+describe('the WhatsApp record on a grant', () => {
+  const grantWith = (bookingId: string, over: Record<string, unknown> = {}) =>
+    f.db.query(
+      `insert into comp_ticket_grants
+         (booking_id, event_id, guest_name, guest_email, guest_phone, issued_by,
+          whatsapp_to, whatsapp_status, whatsapp_message_id, whatsapp_error)
+       values ($1, 'evt_test', 'Job Kurian', 'guest@example.com', $2, 'admin@punerimallus.com',
+               $3, $4, $5, $6)`,
+      [
+        bookingId,
+        over.phone ?? '8669865623',
+        over.to ?? '918669865623',
+        over.status ?? 'SENT',
+        over.messageId ?? 'wamid.TEST',
+        over.error ?? null,
+      ],
+    );
+
+  it('applies on top of the comp schema and leaves its marker', async () => {
+    expect(await f.val<number>(`select count(*) from app_schema_markers where name = 'comp_whatsapp_v1'`)).toBe(1);
+  });
+
+  it('can be run again without complaint', async () => {
+    await f.db.exec(whatsappSql());
+    await f.db.exec(whatsappSql());
+    expect(await f.val<number>(`select count(*) from app_schema_markers where name = 'comp_whatsapp_v1'`)).toBe(1);
+  });
+
+  it('stores what was sent and where it went', async () => {
+    const id = await booking('evt_test');
+    await grantWith(id);
+    const row = await f.db.query<{ whatsapp_to: string; whatsapp_status: string; whatsapp_message_id: string }>(
+      `select whatsapp_to, whatsapp_status, whatsapp_message_id from comp_ticket_grants where booking_id = $1`,
+      [id],
+    );
+    expect(row.rows[0].whatsapp_to).toBe('918669865623');
+    expect(row.rows[0].whatsapp_status).toBe('SENT');
+    expect(row.rows[0].whatsapp_message_id).toBe('wamid.TEST');
+  });
+
+  // Both are kept on purpose: guest_phone is what the admin TYPED, whatsapp_to is where the
+  // message actually went. A pass delivered to a stranger is then traceable to the typo.
+  it('keeps the typed number alongside the number messaged', async () => {
+    const id = await booking('evt_test');
+    await grantWith(id, { phone: '8669865623', to: '918669865623' });
+    expect(await f.val(`select guest_phone from comp_ticket_grants where booking_id = $1`, [id])).toBe('8669865623');
+    expect(await f.val(`select whatsapp_to from comp_ticket_grants where booking_id = $1`, [id])).toBe('918669865623');
+  });
+
+  it('accepts every status the sender can return', async () => {
+    for (const status of ['SENT', 'FAILED', 'SKIPPED']) {
+      const id = await booking('evt_test');
+      await grantWith(id, { status });
+      expect(await f.val(`select whatsapp_status from comp_ticket_grants where booking_id = $1`, [id])).toBe(status);
+    }
+  });
+
+  it('refuses a status nothing in the app produces', async () => {
+    const id = await booking('evt_test');
+    expect(await f.fails(
+      `insert into comp_ticket_grants (booking_id, event_id, guest_name, guest_email, issued_by, whatsapp_status)
+       values ($1, 'evt_test', 'G', 'g@example.com', 'a@b.com', 'DELIVERED')`,
+      [id],
+    )).toMatch(/comp_ticket_grants_whatsapp_status_check/);
+  });
+
+  // A grant issued before any of this existed, or one with no number given. Null has to stay
+  // legal or the migration would break every row already in the register.
+  it('leaves an older grant with no WhatsApp at all', async () => {
+    const id = await booking('evt_test');
+    await f.db.query(
+      `insert into comp_ticket_grants (booking_id, event_id, guest_name, guest_email, issued_by)
+       values ($1, 'evt_test', 'Job Kurian', 'guest@example.com', 'admin@punerimallus.com')`,
+      [id],
+    );
+    expect(await f.val(`select whatsapp_status from comp_ticket_grants where booking_id = $1`, [id])).toBeNull();
+    expect(await f.val(`select whatsapp_to from comp_ticket_grants where booking_id = $1`, [id])).toBeNull();
+  });
+
+  it('records why a send failed, without losing the grant', async () => {
+    const id = await booking('evt_test');
+    await grantWith(id, { status: 'FAILED', messageId: null, error: '131026 Recipient not on WhatsApp' });
+    expect(await f.val(`select whatsapp_error from comp_ticket_grants where booking_id = $1`, [id]))
+      .toMatch(/131026/);
+    expect(await f.val<number>(`select count(*) from comp_ticket_grants where booking_id = $1`, [id])).toBe(1);
+  });
+
+  // The passes themselves must be entirely unaffected by whether a message went out.
+  it('does not touch the booking the passes live in', async () => {
+    const id = await booking('evt_test', { tickets: [{ ticketNumber: 'AP-001' }] });
+    await grantWith(id, { status: 'FAILED' });
+    expect(await f.val(`select status from ticket_bookings where id = $1`, [id])).toBe('CONFIRMED');
+    expect(await f.val(`select source from ticket_bookings where id = $1`, [id])).toBe('COMP');
+  });
+});
+
+/**
+ * The three guards on claiming a comp into an account.
+ *
+ * claimCompBookings builds this UPDATE through PostgREST; the predicates are what stop a claim
+ * becoming a theft, so they are pinned here against a real database rather than trusted to a
+ * chain of query-builder calls that a refactor could quietly drop.
+ */
+describe('claiming a comp into an account', () => {
+  /** Exactly the statement the claim issues, predicates and all. */
+  const claim = (userId: string, ids: string[]) =>
+    f.db.query<{ id: string }>(
+      `update ticket_bookings set user_id = $1
+        where id = any($2::uuid[]) and user_id is null and source = 'COMP'
+        returning id`,
+      [userId, ids],
+    );
+
+  it('gives an unowned comp to the guest who proved the number', async () => {
+    const me = await seedUser(f);
+    const id = await booking('evt_test');
+    expect((await claim(me, [id])).rows.map((r) => r.id)).toEqual([id]);
+    expect(await f.val(`select user_id from ticket_bookings where id = $1`, [id])).toBe(me);
+  });
+
+  // First claim wins. Without this, a recycled number would take the passes off the person who
+  // already has them in their account.
+  it('never takes a booking off the account that already holds it', async () => {
+    const first = await seedUser(f);
+    const second = await seedUser(f);
+    const id = await booking('evt_test');
+    await claim(first, [id]);
+    expect((await claim(second, [id])).rows).toHaveLength(0);
+    expect(await f.val(`select user_id from ticket_bookings where id = $1`, [id])).toBe(first);
+  });
+
+  // The guard that matters most: whatever anyone's identity appears to prove, this can never
+  // move a pass somebody paid for.
+  it('cannot touch a sold booking, even an unowned one', async () => {
+    const me = await seedUser(f);
+    const id = await booking('evt_test', { source: 'SALE', amount: 1249 });
+    expect((await claim(me, [id])).rows).toHaveLength(0);
+    expect(await f.val(`select user_id from ticket_bookings where id = $1`, [id])).toBeNull();
+  });
+
+  it('claims only the bookings named, out of a list', async () => {
+    const me = await seedUser(f);
+    const mine = await booking('evt_test');
+    const other = await booking('evt_test');
+    expect((await claim(me, [mine])).rows.map((r) => r.id)).toEqual([mine]);
+    expect(await f.val(`select user_id from ticket_bookings where id = $1`, [other])).toBeNull();
+  });
+
+  it('leaves the passes themselves alone', async () => {
+    const me = await seedUser(f);
+    const id = await booking('evt_test', { tickets: [{ ticketNumber: 'AP-001', status: 'CONFIRMED' }] });
+    await claim(me, [id]);
+    const tickets = await f.val<{ ticketNumber: string }[]>(`select tickets_data from ticket_bookings where id = $1`, [id]);
+    expect(tickets).toHaveLength(1);
+    expect(tickets[0].ticketNumber).toBe('AP-001');
+    expect(await f.val(`select status from ticket_bookings where id = $1`, [id])).toBe('CONFIRMED');
   });
 });

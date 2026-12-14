@@ -20,6 +20,8 @@ export type GateRole = 'ADMIN' | 'SCANNER';
  * small event has two rows, which the unique index allows since 20261209_volunteer_agents.sql
  * widened it to include the role.
  */
+import { sameEmail } from '@/lib/email-match';
+
 export type StaffRole = 'SCANNER' | 'AGENT';
 
 /**
@@ -88,7 +90,10 @@ async function staffScope(
   const { data, error } = await db.from('event_staff').select('email, role, event_id, active').ilike('email', email);
   if (error) return null;
 
-  const rows = (data || []).filter((r) => r.active && r.role === want);
+  // `sameEmail` and not just the ilike: `_` is a wildcard to ilike and an ordinary character in
+  // an address, so a volunteer listed as `gate_lead@x.com` would otherwise also admit
+  // `gateXlead@x.com`. The query stays as it was; this narrows what it returned.
+  const rows = (data || []).filter((r) => r.active && r.role === want && sameEmail(r.email, email));
   if (rows.length === 0) return null;
 
   // A global row beats an event-scoped one.

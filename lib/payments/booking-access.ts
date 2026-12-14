@@ -3,6 +3,7 @@ import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { checkAdminAccess } from '@/lib/admin';
 import { loadBookingView } from './server';
+import { claimCompBookings } from './comp-claim';
 
 /**
  * Loads a booking only for its owner or an admin. Everyone else gets the same
@@ -22,8 +23,21 @@ export async function loadOwnedBooking(bookingId: string | null): Promise<OwnedB
   const { data: { user } } = await supabaseAuth.auth.getUser();
   if (!user) return { error: NextResponse.json({ error: 'Please log in to view your tickets.' }, { status: 401 }) };
 
-  const view = await loadBookingView(bookingId);
+  let view = await loadBookingView(bookingId);
   const { isAdmin } = await checkAdminAccess();
+
+  // An UNOWNED booking might be this person's complimentary passes: the link in their email and
+  // their WhatsApp message points straight here, and until they claim it this page tells the
+  // guest of honour that their passes do not exist.
+  //
+  // Guarded on `userId === null` so the normal case costs nothing, and so this can never run
+  // against a booking that already belongs to somebody. claimCompBookings decides whether it is
+  // really theirs, from their credential rather than from anything they can type.
+  if (view && !view.userId && !isAdmin) {
+    const claimed = await claimCompBookings({ id: user.id, email: user.email });
+    if (claimed.includes(bookingId)) view = await loadBookingView(bookingId);
+  }
+
   if (!view || (view.userId !== user.id && !isAdmin)) {
     return { error: NextResponse.json({ error: 'Booking not found' }, { status: 404 }) };
   }

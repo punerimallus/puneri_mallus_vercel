@@ -89,6 +89,86 @@ export function compPhone(v: unknown): string | null {
 }
 
 /**
+ * What to tell the admin the moment a grant is issued.
+ *
+ * It says what HAPPENED, not what was attempted, and it puts any failure first. A comp whose
+ * delivery failed is a guest who turns up at the door with nothing to show, and the admin
+ * reading this toast is the only person who can still fix it before the night — so a quiet
+ * "passes issued" over a failed send is the one wording this must never produce.
+ *
+ * WhatsApp failing is reported but not alarming: the email carries the passes, and the usual
+ * cause is simply a number that is not on WhatsApp.
+ */
+export function compDeliveryMessage(input: {
+  passes: number;
+  email: string;
+  /** Status from resendBooking. */
+  emailStatus: string;
+  /** 'SENT' | 'FAILED' | 'SKIPPED'. SKIPPED means no number was given. */
+  whatsappStatus: string;
+}): { text: string; tone: 'success' | 'info' } {
+  const n = `${input.passes} pass${input.passes === 1 ? '' : 'es'}`;
+
+  // Email first, because it is the delivery that actually matters.
+  if (input.emailStatus !== 'SENT') {
+    return { text: `${n} issued, but the email did not send. Use Resend in the ledger below.`, tone: 'info' };
+  }
+  if (input.whatsappStatus === 'SENT') {
+    return { text: `${n} issued, emailed to ${input.email} and sent on WhatsApp.`, tone: 'success' };
+  }
+  if (input.whatsappStatus === 'FAILED') {
+    return {
+      text: `${n} issued and emailed to ${input.email}. WhatsApp did not go through — that number may not be on WhatsApp.`,
+      tone: 'info',
+    };
+  }
+  return { text: `${n} issued and emailed to ${input.email}.`, tone: 'success' };
+}
+
+/** The domain a phone sign-in's account is created under. The number IS the local part. */
+export const GHOST_EMAIL_DOMAIN = 'punerimallus.com';
+
+/**
+ * The address the account of a given phone number really has.
+ *
+ * A phone sign-in has no mailbox, so the entry gate creates the account as
+ * `<10-digit mobile>@punerimallus.com` (see GlobalEntryGate). That address is the LOGIN
+ * CREDENTIAL, which is what makes it worth matching on: it exists only because Firebase
+ * verified an OTP on that number, and it cannot be changed to somebody else's because Supabase
+ * posts a confirmation link to the new address and nothing can receive mail at one of these.
+ */
+export function phoneGhostEmail(phone: unknown): string | null {
+  const p = compPhone(phone);
+  return p ? `${p}@${GHOST_EMAIL_DOMAIN}` : null;
+}
+
+/**
+ * What a signed-in account PROVES about who its owner is.
+ *
+ * Read from the auth email — the credential they signed in with — and deliberately never from
+ * `profiles.phone_number` or `profiles.email`. Both of those are self-asserted: the profile
+ * page writes them straight from a form, RLS allows a user to update their own row and carries
+ * no WITH CHECK, so anyone can set either to anything. Claiming a VIP's complimentary passes
+ * would otherwise be a matter of typing their number into the profile form.
+ *
+ * Returns the phone for a phone account and the email for an email one, never both: an account
+ * has exactly one credential, and matching on a field it did not prove is the bug this function
+ * exists to prevent.
+ */
+export function compIdentityOf(authEmail: string | null | undefined): { phone: string | null; email: string | null } {
+  const raw = String(authEmail || '').trim().toLowerCase();
+  if (!raw) return { phone: null, email: null };
+  // Anchored, and the mobile shape is required: "admin@punerimallus.com" is a colleague, not a
+  // phone account, and must not be read as the phone number "admin". Written out rather than
+  // built from GHOST_EMAIL_DOMAIN because a regex assembled from a string is the kind of thing
+  // that silently stops anchoring; a test round-trips phoneGhostEmail through here to keep the
+  // two in step.
+  const ghost = /^([6-9]\d{9})@punerimallus\.com$/.exec(raw);
+  if (ghost) return { phone: ghost[1], email: null };
+  return { phone: null, email: raw };
+}
+
+/**
  * Validate an admin's comp request against the real categories.
  *
  * Every rule here is also enforced by the database when the seats are reserved — a paused or
@@ -134,6 +214,22 @@ export function checkCompRequest(input: CompRequest, categories: CompCategory[])
       qty,
       // Zero: the pass is free, and this is the price the PDF receipt prints.
       unitPrice: 0,
+      // And SAID to be free, which is a different thing from costing nothing. The whole app
+      // keys the difference between a pass that was bought and one that was given off this
+      // flag, and a comp without it was being read as a purchase in three places:
+      //
+      //   the PDF        priced the pass at the category's full price and printed no
+      //                  COMPLIMENTARY mark, so a guest's pass was indistinguishable from a
+      //                  sold one at the door and quoted a figure they never paid
+      //   the buy limit  counted comp passes against the seven a buyer may purchase, so a
+      //                  guest given five passes could then buy only two — a refusal the
+      //                  database itself would never have made, since comp seats are held
+      //                  against no account at all
+      //   the price      passPriceLookup charges for any pass not marked free
+      //
+      // unitPrice alone did not do it: the PDF is rebuilt from the BOOKING, which has no cart
+      // to read a price from and so looks the category price up again.
+      free: true,
       numberWidth: ticketNumberWidth(cat.capacity),
     });
     passes += qty;

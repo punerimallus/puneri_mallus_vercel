@@ -192,6 +192,57 @@ export async function releaseReservation(reservationId: string) {
   return releaseInventory({ rpc: (fn, args) => supabaseAdmin().rpc(fn, args) }, reservationId);
 }
 
+/**
+ * Send a booking's passes on WhatsApp.
+ *
+ * ONE function for every kind of pass — bought, upgraded, sold at a volunteer's desk, or given
+ * away as a comp. What goes out is a single Meta-APPROVED template with a fixed set of
+ * parameters, and the surest way to break an approved template is to have a second place that
+ * builds the same message slightly differently. So there is one builder, and callers differ
+ * only in where the number and the name came from.
+ *
+ * `to` must ALREADY be a digits-only international number. It is not re-normalised here on
+ * purpose: a stored number has been through normalizeWhatsAppNumber once, and running a
+ * non-Indian one through it a second time (with its leading "+" long gone) would turn a valid
+ * destination into null.
+ *
+ * Never throws. A WhatsApp failure must not be able to undo a pass that has already been
+ * issued — the caller records the outcome and the guest still has the email.
+ */
+export async function sendPassesOnWhatsApp(input: {
+  /** Digits-only international number, e.g. "919876543210". */
+  to: string | null | undefined;
+  bookingId: string | null | undefined;
+  /** Whose name to greet: the attendee at a desk, the guest on a comp, else the buyer. */
+  name: string | null | undefined;
+  event: EventSnapshot | null | undefined;
+  /** Identifies this send in the log only; never sent to Meta. */
+  ref: string;
+}): Promise<{ status: 'SENT' | 'FAILED' | 'SKIPPED'; messageId?: string; error?: string }> {
+  const cfg = whatsappEnabled() ? whatsappConfig() : null;
+  if (!cfg) return { status: 'SKIPPED', error: 'WhatsApp is not configured' };
+  if (!input.to || !input.bookingId) return { status: 'SKIPPED', error: 'No WhatsApp number' };
+
+  const pdf = await renderBookingPdf(input.bookingId);
+  if (!pdf) return { status: 'FAILED', error: 'Booking not found' };
+
+  const ev = input.event;
+  const res = await sendTicketOnWhatsApp(cfg, {
+    to: input.to,
+    buyerName: greetingFirstName(input.name, null),
+    eventTitle: ev?.title || 'your event',
+    eventWhen: [formatEventDate(ev?.date), ev?.time].filter(Boolean).join(', '),
+    eventVenue: ev?.location || 'Pune',
+    ticketsLink: siteUrl(`/tickets/${input.bookingId}`),
+    bookingRef: input.bookingId.split('-')[0].toUpperCase(),
+    pdf: Buffer.from(pdf.base64, 'base64'),
+    filename: pdf.filename,
+  });
+  if (res.ok) return { status: 'SENT', messageId: res.messageId };
+  log('WHATSAPP_SEND_FAILED', { ref: input.ref, code: res.code, error: res.error });
+  return { status: 'FAILED', error: `${res.code ?? ''} ${res.error}`.trim() };
+}
+
 export const fulfilmentDeps: FulfilmentDeps = {
   getOrder,
   updateOrder,
@@ -613,11 +664,9 @@ export const deliveryDeps: DeliveryDeps = {
   },
 
   async sendTicketWhatsApp(order) {
-    const cfg = whatsappEnabled() ? whatsappConfig() : null;
-    if (!cfg) return { status: 'SKIPPED', error: 'WhatsApp is not configured' };
+    // Checked before the profile read below, not after: an order with nothing to send to must
+    // not cost a query.
     if (!order.whatsapp_to || !order.booking_id) return { status: 'SKIPPED', error: 'No WhatsApp number on the order' };
-    const pdf = await renderBookingPdf(order.booking_id);
-    if (!pdf) return { status: 'FAILED', error: 'Booking not found' };
     // Never read on an agent sale. The order belongs to the VOLUNTEER who paid, so this profile
     // is theirs — and the attendee's name is OPTIONAL at the desk, so keying this on
     // `attendee_name` instead would quietly bring the bug back: a blank name would fall through
@@ -626,22 +675,14 @@ export const deliveryDeps: DeliveryDeps = {
     const profile = !order.agent_email && order.user_id
       ? ((await supabaseAdmin().from('profiles').select('full_name').eq('id', order.user_id).maybeSingle()).data as { full_name: string | null } | null)
       : null;
-    const ev = order.event_snapshot;
-    const res = await sendTicketOnWhatsApp(cfg, {
+    return sendPassesOnWhatsApp({
       to: order.whatsapp_to,
+      bookingId: order.booking_id,
       // The attendee the agent typed in, when there is one; otherwise the buyer's own profile.
-      buyerName: greetingFirstName(order.attendee_name, profile?.full_name),
-      eventTitle: ev?.title || 'your event',
-      eventWhen: [formatEventDate(ev?.date), ev?.time].filter(Boolean).join(', '),
-      eventVenue: ev?.location || 'Pune',
-      ticketsLink: siteUrl(`/tickets/${order.booking_id}`),
-      bookingRef: order.booking_id.split('-')[0].toUpperCase(),
-      pdf: Buffer.from(pdf.base64, 'base64'),
-      filename: pdf.filename,
+      name: order.attendee_name || profile?.full_name,
+      event: order.event_snapshot,
+      ref: order.razorpay_order_id,
     });
-    if (res.ok) return { status: 'SENT', messageId: res.messageId };
-    log('WHATSAPP_SEND_FAILED', { orderId: order.razorpay_order_id, code: res.code, error: res.error });
-    return { status: 'FAILED', error: `${res.code ?? ''} ${res.error}`.trim() };
   },
 
   async sendMembershipEmail(to, orderId, paymentId) {

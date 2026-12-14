@@ -1,6 +1,7 @@
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
 import { NextResponse } from 'next/server';
+import { sameEmail } from '@/lib/email-match';
 
 /**
  * Who is logged in, verified. `getClaims()` checks the login token's signature locally when the project uses
@@ -69,12 +70,18 @@ export async function checkAdminAccess() {
   const user = await getVerifiedUser(supabase);
   if (!user) return { isAdmin: false, user: null };
 
-  // Use .ilike for a safer, case-insensitive match
-  const { data: adminEntry } = await supabase
+  // Case-insensitive, by `.ilike` — but `ilike` is a PATTERN match, and `_` is both a wildcard
+  // in it and an ordinary character in an email address. An admin listed as `event_lead@x.com`
+  // would therefore also be matched by `eventXlead@x.com` signing in. The query is left as it
+  // was so a real admin can never be locked out by a casing surprise, and the result is checked
+  // exactly here instead. See lib/email-match.ts.
+  const { data: adminRows } = await supabase
     .from('authorized_admins')
     .select('email')
-    .ilike('email', user.email || '') 
-    .maybeSingle(); 
+    .ilike('email', user.email || '')
+    .limit(10);
+
+  const adminEntry = (adminRows || []).find((r) => sameEmail(r.email, user.email));
 
   return {
     isAdmin: !!adminEntry,

@@ -3,6 +3,7 @@ import { checkAdminAccess, requireAdmin } from '@/lib/admin';
 import { supabaseAdmin } from '@/lib/payments/server';
 import { asMarkerDb, checkSchema } from '@/lib/payments/schema-check';
 import { gateIdentifier, type StaffRole } from '@/lib/payments/staff';
+import { sameEmail } from '@/lib/email-match';
 
 export const dynamic = 'force-dynamic';
 
@@ -72,7 +73,7 @@ export async function POST(req: Request) {
   // an expression index — and Postgres can only infer an ON CONFLICT target from an index whose
   // definition matches literally, so `onConflict: 'email,event_id'` fails outright. Look the
   // person up the same case-insensitive way the gate does, then update or insert.
-  const { data: sameEmail, error: findErr } = await db.from('event_staff').select(COLS).ilike('email', email);
+  const { data: listed, error: findErr } = await db.from('event_staff').select(COLS).ilike('email', email);
   if (findErr) {
     console.error('STAFF_LOOKUP_ERROR:', findErr.message);
     return NextResponse.json({ error: 'Could not add them to the gate list.' }, { status: 500 });
@@ -84,7 +85,9 @@ export async function POST(req: Request) {
   // Matching on the role matters. Without it, adding an existing gate volunteer as an agent would
   // find their SCANNER row and rewrite its role — silently taking them off the door in order to
   // put them on a desk.
-  const existing = (sameEmail || []).find((r) => (r.event_id ?? null) === eventId && r.role === role);
+  const existing = (listed || []).find(
+    (r) => (r.event_id ?? null) === eventId && r.role === role && sameEmail(r.email, email),
+  );
 
   if (existing) {
     // `role` is not in the patch: it is what we matched on, so there is nothing to change.
@@ -111,7 +114,9 @@ export async function POST(req: Request) {
     // Two admins adding the same person at the same moment: the index caught the loser.
     if (error.code === '23505') {
       const { data: raced } = await db.from('event_staff').select(COLS).ilike('email', email);
-      const row = (raced || []).find((r) => (r.event_id ?? null) === eventId && r.role === role);
+      const row = (raced || []).find(
+        (r) => (r.event_id ?? null) === eventId && r.role === role && sameEmail(r.email, email),
+      );
       if (row) return NextResponse.json({ staff: row, alreadyListed: true });
     }
     console.error('STAFF_ADD_ERROR:', error.message);

@@ -8,10 +8,10 @@
 // a name against every free seat, and a running total of what the guest list costs.
 
 import { useEffect, useState } from 'react';
-import { DoorOpen, Gift, Loader2, Mail, Plus, Send, Ticket, Trash2, UserPlus } from 'lucide-react';
+import { Check, DoorOpen, Gift, Loader2, Mail, MessageSquare, Plus, Send, Ticket, Trash2, UserPlus, X } from 'lucide-react';
 import { useAlert } from '@/context/AlertContext';
 import { seatsLeft } from '@/lib/payments/seats';
-import { ACCESS_PASS, COMP_REASONS, MAX_COMP_PASSES, MAX_NOTE_LENGTH, isAccessPass } from '@/lib/payments/comp';
+import { ACCESS_PASS, COMP_REASONS, MAX_COMP_PASSES, MAX_NOTE_LENGTH, compDeliveryMessage, isAccessPass } from '@/lib/payments/comp';
 import { formatAmount } from '@/lib/payments/format';
 
 interface Grant {
@@ -20,6 +20,8 @@ interface Grant {
   guest_name: string;
   guest_email: string;
   guest_phone: string | null;
+  /** Null on a grant issued before WhatsApp delivery existed, or with no number given. */
+  whatsapp_status?: string | null;
   reason: string;
   note: string | null;
   passes: number;
@@ -120,14 +122,15 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
       });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) { showAlert(data.error || 'Could not issue those passes.', 'error'); return; }
-      // Say what actually happened to the email rather than claiming it was sent: a comp whose
-      // delivery failed is a guest who turns up with nothing to show at the gate.
-      showAlert(
-        data.delivery === 'SENT'
-          ? `${data.passes} pass${data.passes > 1 ? 'es' : ''} issued and emailed to ${guestEmail}.`
-          : `${data.passes} pass${data.passes > 1 ? 'es' : ''} issued, but the email did not send. Use Resend in the ledger below.`,
-        data.delivery === 'SENT' ? 'success' : 'info',
-      );
+      // Say what actually happened to each delivery rather than claiming it was sent: a comp
+      // whose delivery failed is a guest who turns up with nothing to show at the gate.
+      const said = compDeliveryMessage({
+        passes: Number(data.passes) || 0,
+        email: guestEmail,
+        emailStatus: String(data.delivery || ''),
+        whatsappStatus: String(data.whatsapp || 'SKIPPED'),
+      });
+      showAlert(said.text, said.tone);
       setOpen(false);
       onIssued();
     } catch {
@@ -215,6 +218,11 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
             <div className="space-y-1.5">
               <label className={lab}>Phone (optional)</label>
               <input value={guestPhone} onChange={(e) => setGuestPhone(e.target.value)} placeholder="10 digits" className={input} />
+              {/* Said plainly, because it changes what typing here DOES. Before, the number was
+                  filed and nothing was sent to it. */}
+              <p className="text-[9px] font-bold uppercase tracking-widest text-zinc-600 pt-0.5">
+                Passes also go to this number on WhatsApp
+              </p>
             </div>
             <div className="space-y-1.5">
               <label className={lab}>Why</label>
@@ -339,6 +347,26 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
                     <td className="p-5">
                       <span className="text-white uppercase tracking-wider block mb-1">{g.guest_name}</span>
                       <span className="text-[10px] text-zinc-500 flex items-center gap-1.5"><Mail size={9} /> {g.guest_email}</span>
+                      {/* Only when a number was given. A blank line here would read as "no
+                          WhatsApp was attempted" on grants where one was. */}
+                      {g.guest_phone && (
+                        <span
+                          className={`text-[10px] flex items-center gap-1.5 mt-0.5 ${
+                            g.whatsapp_status === 'SENT' ? 'text-green-500'
+                            : g.whatsapp_status === 'FAILED' ? 'text-brandRed'
+                            : 'text-zinc-600'
+                          }`}
+                          title={
+                            g.whatsapp_status === 'SENT' ? 'Passes delivered on WhatsApp'
+                            : g.whatsapp_status === 'FAILED' ? 'WhatsApp did not go through — the email still did'
+                            : 'No WhatsApp was sent for this grant'
+                          }
+                        >
+                          <MessageSquare size={9} /> {g.guest_phone}
+                          {g.whatsapp_status === 'SENT' && <Check size={9} />}
+                          {g.whatsapp_status === 'FAILED' && <X size={9} />}
+                        </span>
+                      )}
                       {g.note && <span className="text-[10px] text-zinc-600 italic block mt-1">{g.note}</span>}
                     </td>
                     <td className="p-5">
