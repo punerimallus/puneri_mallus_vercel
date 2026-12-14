@@ -10,6 +10,7 @@
 import { useEffect, useState } from 'react';
 import { Check, DoorOpen, Gift, Loader2, Mail, MessageSquare, Plus, Send, Ticket, Trash2, UserPlus, X } from 'lucide-react';
 import { useAlert } from '@/context/AlertContext';
+import TribeConfirm from '@/components/TribeConfirm';
 import { seatsLeft } from '@/lib/payments/seats';
 import { ACCESS_PASS, COMP_REASONS, MAX_COMP_PASSES, MAX_NOTE_LENGTH, compDeliveryMessage, isAccessPass } from '@/lib/payments/comp';
 import { formatAmount } from '@/lib/payments/format';
@@ -60,6 +61,10 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
   const [issuing, setIssuing] = useState(false);
   const [makingPass, setMakingPass] = useState(false);
   const [deleting, setDeleting] = useState<string | null>(null);
+  // The grant the admin asked to delete. Kept even while the box animates shut, so the
+  // name and the count do not blank out halfway through the exit.
+  const [pending, setPending] = useState<Grant | null>(null);
+  const [confirmOpen, setConfirmOpen] = useState(false);
   const { showAlert } = useAlert();
 
   /**
@@ -149,12 +154,6 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
    * guest is not told anything.
    */
   const remove = async (g: Grant) => {
-    const confirmed = confirm(
-      `Delete the ${g.passes} pass${g.passes === 1 ? '' : 'es'} given to ${g.guest_name}?\n\n` +
-        `They stop working at the gate and the seats go straight back on sale.\n\n` +
-        `This cannot be undone, and ${g.guest_email} is NOT told - tell them yourself if they are expecting to come.`,
-    );
-    if (!confirmed) return;
     setDeleting(g.booking_id);
     try {
       const res = await fetch('/api/admin/tickets/comp', {
@@ -172,6 +171,7 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
       showAlert('Network error. Nothing was deleted.', 'error');
     } finally {
       setDeleting(null);
+      setConfirmOpen(false);
     }
   };
 
@@ -386,7 +386,7 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
                     <td className="p-5 text-right">
                       <button
                         type="button"
-                        onClick={() => remove(g)}
+                        onClick={() => { setPending(g); setConfirmOpen(true); }}
                         disabled={deleting === g.booking_id}
                         title={`Delete ${g.guest_name}'s passes and put the seats back on sale`}
                         aria-label={`Delete ${g.guest_name}'s passes`}
@@ -408,6 +408,31 @@ export default function CompPassIssuer({ eventId, categories, grants, onIssued }
           No complimentary passes issued for this event.
         </p>
       )}
+
+      {/* Our own box, never the browser's. This screen is read across a counter with the guest
+          standing at it, and "localhost:3000 says" reads as something broken rather than as a
+          decision the operator is about to make. */}
+      <TribeConfirm
+        isOpen={confirmOpen}
+        onCancel={() => setConfirmOpen(false)}
+        onConfirm={() => { if (pending) remove(pending); }}
+        loading={!!pending && deleting === pending.booking_id}
+        icon={<Trash2 size={30} />}
+        title={`Delete the ${pending?.passes ?? 0} pass${(pending?.passes ?? 0) === 1 ? '' : 'es'} given to ${pending?.guest_name ?? ''}?`}
+        message="They stop working at the gate and the seats go straight back on sale."
+        confirmLabel="Delete these passes"
+        loadingLabel="Taking the passes back..."
+        cancelLabel="Keep them"
+      >
+        {/* Not in the shouted style above: an address read out across a counter has to be
+            legible, and an email in italic uppercase is one nobody can check. */}
+        <p className="text-sm font-bold text-zinc-400 leading-relaxed">
+          This cannot be undone, and{' '}
+          <span className="text-white break-all">{pending?.guest_email}</span> is{' '}
+          <span className="text-brandRed">not</span> told &mdash; tell them yourself if they are
+          expecting to come.
+        </p>
+      </TribeConfirm>
     </div>
   );
 }

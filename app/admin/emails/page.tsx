@@ -6,6 +6,7 @@ import {
   RefreshCw, X, ShieldCheck, Ticket, Crown, UserPlus, History, Link2, Database, Plus
 } from 'lucide-react';
 import { useAlert } from '@/context/AlertContext';
+import { useConfirm } from '@/context/ConfirmContext';
 import { parseRecipients } from '@/lib/bulk-mail/recipients';
 import { CAMPAIGN_TEMPLATES, CampaignContent, EMPTY_CAMPAIGN, MERGE_TAGS } from '@/lib/bulk-mail/templates';
 
@@ -24,6 +25,7 @@ const card = "bg-zinc-950 border border-white/10 rounded-3xl p-6 md:p-8";
 
 export default function EmailStudio() {
   const { showAlert } = useAlert();
+  const confirm = useConfirm();
 
   const [status, setStatus] = useState<Status | null>(null);
   const [recipientsText, setRecipientsText] = useState('');
@@ -170,11 +172,19 @@ export default function EmailStudio() {
   };
 
   // ---- compose helpers ------------------------------------------------------------------------
-  const applyTemplate = (id: string) => {
+  const applyTemplate = async (id: string) => {
     const tpl = CAMPAIGN_TEMPLATES.find((t) => t.id === id);
     if (!tpl) return;
     const dirty = content.subject || content.heading || content.body;
-    if (dirty && id !== templateId && !confirm('Replace what you have written with this template?')) return;
+    if (dirty && id !== templateId) {
+      const ok = await confirm({
+        title: 'Replace what you have written?',
+        message: 'This template overwrites the subject, heading and body you have already typed.',
+        confirmLabel: 'Use the template',
+        cancelLabel: 'Keep my draft',
+      });
+      if (!ok) return;
+    }
     setTemplateId(id);
     setContent(tpl.content);
   };
@@ -231,8 +241,14 @@ export default function EmailStudio() {
     showAlert(`Loaded ${failures.length} failed address${failures.length === 1 ? '' : 'es'} into the recipient list`, 'info');
   };
 
-  const clearAll = () => {
-    if (!confirm('Clear the recipient list and the message?')) return;
+  const clearAll = async () => {
+    const ok = await confirm({
+      title: 'Clear the recipient list and the message?',
+      message: 'The addresses you have pasted and everything you have written go together. This cannot be undone.',
+      confirmLabel: 'Clear it all',
+      cancelLabel: 'Leave it',
+    });
+    if (!ok) return;
     setRecipientsText(''); setContent(EMPTY_CAMPAIGN); setTemplateId('blank'); setLastResult(null);
   };
 

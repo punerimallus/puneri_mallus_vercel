@@ -5,6 +5,7 @@ import Script from "next/script";
 import Navbar from "@/components/Navbar";
 import Preloader from "@/components/Preloader";
 import { AlertProvider } from "@/context/AlertContext";
+import { ConfirmProvider } from "@/context/ConfirmContext";
 import Footer from "@/components/Footer";
 import { SpeedInsights } from "@vercel/speed-insights/next";
 import { Analytics } from "@vercel/analytics/next";
@@ -135,23 +136,25 @@ if (!new RegExp('^/(admin|gate|agent)(/|$)').test(location.pathname)) fbq('track
         <MetaPixelEvents />
 
         <AlertProvider>
-          <Preloader />
-          <Navbar />
-          <main className="min-h-screen w-full overflow-x-hidden">
-            {children}
+          <ConfirmProvider>
+            <Preloader />
+            <Navbar />
+            <main className="min-h-screen w-full overflow-x-hidden">
+              {children}
             
-            {/* 🔥 Client-side path checking happens safely inside this component */}
-            <ConditionalGate />
+              {/* 🔥 Client-side path checking happens safely inside this component */}
+              <ConditionalGate />
             
-            <Script
-              id="razorpay-checkout-js"
-              src="https://checkout.razorpay.com/v1/checkout.js"
-              strategy="lazyOnload"
-            />
-            <SpeedInsights />
-            <Analytics/>
-          </main>
-          <Footer />
+              <Script
+                id="razorpay-checkout-js"
+                src="https://checkout.razorpay.com/v1/checkout.js"
+                strategy="lazyOnload"
+              />
+              <SpeedInsights />
+              <Analytics/>
+            </main>
+            <Footer />
+          </ConfirmProvider>
         </AlertProvider>
         <WhatsAppTribe 
           label="JOIN OUR COMMUNITY " 

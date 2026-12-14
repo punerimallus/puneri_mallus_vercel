@@ -5,6 +5,7 @@ import {
   QrCode, Info, Search, CalendarDays, Copy, Check, Store, ScanLine,
 } from 'lucide-react';
 import { useAlert } from '@/context/AlertContext';
+import { useConfirm } from '@/context/ConfirmContext';
 import { gateIdentifier, gateIdentifierLabel } from '@/lib/payments/staff';
 
 interface Staff {
@@ -35,6 +36,7 @@ interface EventOption {
  */
 export default function GateVolunteersPage() {
   const { showAlert } = useAlert();
+  const confirm = useConfirm();
   const [staff, setStaff] = useState<Staff[]>([]);
   const [events, setEvents] = useState<EventOption[]>([]);
   const [loading, setLoading] = useState(true);
@@ -132,7 +134,13 @@ export default function GateVolunteersPage() {
   };
 
   const remove = async (s: Staff) => {
-    if (!confirm(`Remove ${gateIdentifierLabel(s.email)} from the gate list? Their past scans stay in the log.`)) return;
+    const ok = await confirm({
+      title: `Remove ${gateIdentifierLabel(s.email)} from the gate list?`,
+      message: 'They stop being able to scan immediately. Their past scans stay in the log.',
+      confirmLabel: 'Remove them',
+      cancelLabel: 'Keep them on',
+    });
+    if (!ok) return;
     const res = await fetch(`/api/admin/staff?id=${encodeURIComponent(s.id)}`, { method: 'DELETE' });
     if (!res.ok) {
       showAlert('Could not remove them.', 'error');

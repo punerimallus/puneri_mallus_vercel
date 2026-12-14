@@ -8,6 +8,7 @@ import {
 } from 'lucide-react';
 import Link from 'next/link';
 import { useAlert } from '@/context/AlertContext';
+import { useConfirm } from '@/context/ConfirmContext';
 import { seatsInUse } from '@/lib/payments/seats';
 import { ATTENDANCE_LABEL, AttendanceState, admittedBy, attendancePercent, bookingAttendance, eventAttendance, type ScanLogRow } from '@/lib/payments/attendance';
 import { progressOf, seatRangeLabel } from '@/lib/payments/scan';
@@ -33,6 +34,7 @@ export default function BoxOfficeDashboard() {
   // Who has come through the door: All, or one of the attendance states.
   const [doorFilter, setDoorFilter] = useState<'ALL' | AttendanceState>('ALL');
   const { showAlert } = useAlert();
+  const confirm = useConfirm();
 
   const fetchDashboard = async (eventId: string) => {
     setRefreshing(true);
@@ -154,12 +156,19 @@ export default function BoxOfficeDashboard() {
    */
   const [voiding, setVoiding] = useState<string | null>(null);
   const voidPass = async (booking: any, ticketNumber: string) => {
-    const confirmed = confirm(
-      `Void pass ${ticketNumber}?\n\n` +
-        `It will stop working at the gate and its seat goes back on sale immediately.\n\n` +
-        `This does NOT refund any money — do that in Razorpay separately if you mean to.`,
-    );
-    if (!confirmed) return;
+    const ok = await confirm({
+      title: `Void pass ${ticketNumber}?`,
+      message: 'It stops working at the gate and its seat goes back on sale immediately.',
+      confirmLabel: 'Void this pass',
+      cancelLabel: 'Leave it working',
+      detail: (
+        <p className="text-sm font-bold text-zinc-400 leading-relaxed">
+          This does <span className="text-brandRed">not</span> refund any money &mdash; do that in
+          Razorpay separately if you mean to.
+        </p>
+      ),
+    });
+    if (!ok) return;
     setVoiding(ticketNumber);
     try {
       const res = await fetch('/api/admin/tickets/void', {
@@ -219,7 +228,19 @@ export default function BoxOfficeDashboard() {
     const what = ticket
       ? `${count ?? remaining} on ${ticket.ticketNumber}`
       : `all ${remaining} on this booking`;
-    if (!confirm(`Check in ${what} for ${who}?\n\nThis admits them as if they had been scanned, and it cannot be undone.\n\nYour name goes on the entry.`)) return;
+    // 'action', not 'danger': letting somebody in is a deliberate step, not a destruction,
+    // and the red box is kept for things that take something away.
+    const ok = await confirm({
+      title: `Check in ${what} for ${who}?`,
+      tone: 'action',
+      message: 'This admits them as if they had been scanned, and it cannot be undone.',
+      confirmLabel: 'Let them in',
+      cancelLabel: 'Not yet',
+      detail: (
+        <p className="text-sm font-bold text-zinc-400 leading-relaxed">Your name goes on the entry.</p>
+      ),
+    });
+    if (!ok) return;
 
     setCheckingIn(busyKey);
     try {
