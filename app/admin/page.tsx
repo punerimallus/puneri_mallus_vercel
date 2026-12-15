@@ -11,7 +11,8 @@ import {
   Mail,
   UserCheck,
   ScanLine,
-  QrCode
+  QrCode,
+  Store
 } from 'lucide-react';
 import Link from 'next/link';
 import AddAdminCard from '@/components/admin/AddAdminCard';
@@ -131,6 +132,14 @@ export default function AdminPortal() {
       link: "/gate",
       status: "Live",
       color: "from-green-400/20"
+    },
+    {
+      title: "Agent Desk",
+      desc: "Sell passes in person and take the money at a counter. The attendee gets their passes by email and WhatsApp, and the sale is recorded against whoever took it.",
+      icon: <Store className="text-fuchsia-400" size={32} />,
+      link: "/agent",
+      status: "Live",
+      color: "from-fuchsia-400/20"
     },
     {
       title: "Email Studio",

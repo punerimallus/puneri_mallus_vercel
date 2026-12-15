@@ -6,7 +6,7 @@
 // sentence rather than a raised Postgres exception.
 
 import { describe, expect, it } from 'vitest';
-import { ACCESS_PASS, GHOST_EMAIL_DOMAIN, MAX_COMP_PASSES, checkCompDeletable, checkCompRequest, compAdmits, compDeliveryMessage, compIdentityOf, compPhone, compReservationId, isAccessPass, isCompReservation, phoneGhostEmail, publiclyListed, type CompCategory } from '@/lib/payments/comp';
+import { ACCESS_PASS, GHOST_EMAIL_DOMAIN, MAX_COMP_PASSES, checkCompDeletable, checkCompRequest, compAdmits, compDeliveryMessage, compIdentityOf, compPhone, compReservationId, isAccessPass, isComp, isCompReservation, phoneGhostEmail, publiclyListed, type CompCategory } from '@/lib/payments/comp';
 import { normalizeWhatsAppNumber } from '@/lib/whatsapp';
 import { PaymentInputError, type Allocation, type PaymentOrder } from '@/lib/payments/types';
 import { buildIssuedTickets } from '@/lib/payments/fulfil';
@@ -270,6 +270,23 @@ describe('publiclyListed', () => {
   });
 });
 
+
+describe('isComp', () => {
+  // Two things read this now: deleting a grant, and whether the PDF prints a receipt page.
+  it('is true only for a booking marked COMP', () => {
+    expect(isComp('COMP')).toBe(true);
+    expect(isComp('comp')).toBe(true);
+    expect(isComp(' COMP')).toBe(false); // the column is checked against exactly these two words
+  });
+
+  it('fails closed on anything it cannot read', () => {
+    // A sale read as a comp loses its receipt and becomes deletable. A comp read as a sale
+    // prints one page too many. Only one of those is worth risking.
+    for (const source of [undefined, null, '', 'SALE', 'Sale', 'anything']) {
+      expect(isComp(source)).toBe(false);
+    }
+  });
+});
 
 describe('checkCompDeletable', () => {
   const pass = (over: Record<string, unknown> = {}) => ({ categoryId: 'cat1', ticketNumber: 'AP-001', status: 'ISSUED', ...over });

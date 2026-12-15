@@ -21,6 +21,7 @@ import { whatsappConfig, whatsappEnabled, sendTicketOnWhatsApp, maskNumber, gree
 import { formatEventDate } from './format';
 import { groupSizeOf, progressOf } from './scan';
 import { fetchLogoBase64, generateTicketPdf, pdfPasses } from './ticket-pdf';
+import { isComp } from './comp';
 import { EventSnapshot, FulfilmentSource, GatewayPayment, IssuedTicket, OrderStatus, PaymentInputError, PaymentOrder } from './types';
 import { couponError, type Coupon } from './coupons';
 import { confirmInventory, expireStaleHolds, releaseInventory, reserveInventory, ReserveRequest } from './inventory';
@@ -500,6 +501,8 @@ async function buildAndSendTickets(
   pointsApplied: number,
   totalAmount: number,
   payment?: { orderId?: string | null; paymentId?: string | null; totalPaidPaise?: number | null; extraCharge?: number | null; paidAt?: Date | string | null },
+  /** Given, not sold: the PDF then prints no receipt page. Only the comp path passes this. */
+  complimentary?: boolean,
 ) {
   const logo = await fetchLogoBase64(baseUrl());
   const pdf = await generateTicketPdf({
@@ -511,6 +514,7 @@ async function buildAndSendTickets(
     logoBase64: logo,
     baseUrl: baseUrl(),
     payment,
+    complimentary,
     signTicket,
   });
   // The email states what was actually charged (including the gateway fee) when we know it.
@@ -760,6 +764,7 @@ export async function resendBooking(bookingId: string, opts: { overrideEmail?: s
     event_id: string;
     amount_paid: number;
     status?: string;
+    source?: string | null;
     last_emailed_at?: string | null;
     email_attempts?: number;
     tickets_data: { categoryId?: string; categoryName: string; ticketNumber: string }[];
@@ -786,7 +791,10 @@ export async function resendBooking(bookingId: string, opts: { overrideEmail?: s
   const attempts = (booking.email_attempts || 0) + 1;
   const at = new Date().toISOString();
   try {
-    await buildAndSendTickets(booking.id, to, tickets, await getEventSnapshot(booking.event_id), 0, booking.amount_paid);
+    // This branch IS the comp path: a complimentary booking has no payment_orders row, which is
+    // why the branch above returned early for every sale. Reading the source anyway rather than
+    // assuming it - a sale whose order row was lost would land here too, and it keeps its receipt.
+    await buildAndSendTickets(booking.id, to, tickets, await getEventSnapshot(booking.event_id), 0, booking.amount_paid, undefined, isComp(booking.source));
     await deliveryDeps.markBookingEmail(booking.id, 'SENT', attempts, at);
     if (opts.overrideEmail) await must(db.from('ticket_bookings').update({ email: to }).eq('id', booking.id));
     return { status: 'SENT' as const };
@@ -837,6 +845,11 @@ export interface BookingView {
   payment: { orderId: string | null; paymentId: string | null; paidAt: string | null };
   /** Only reports what really happened: nothing is claimed unless the message was accepted by WhatsApp. */
   whatsapp: { optedIn: boolean; status: 'SENT' | 'FAILED' | 'SKIPPED' | null; to: string };
+  /**
+   * Given, not sold - `ticket_bookings.source` is COMP. The PDF prints no receipt page for one;
+   * see `complimentary` on TicketPdfInput for why that is read from the source and not the price.
+   */
+  complimentary: boolean;
 }
 
 /** Everything the ticket page and the PDF download need for one booking, in one shape. */
@@ -849,6 +862,7 @@ export async function loadBookingView(bookingId: string): Promise<(BookingView &
     event_id: string;
     status?: string;
     created_at?: string | null;
+    source?: string | null;
     tickets_data: { categoryId?: string; categoryName: string; ticketNumber: string; status?: 'ISSUED' | 'CHECKED_IN' | 'REFUNDED'; groupSize?: number; admitted?: number; free?: boolean; couponCode?: string; group?: boolean; groupName?: string; groupSeats?: string[]; upgradedTo?: string }[] | null;
   } | null;
   if (!booking) return null;
@@ -901,6 +915,9 @@ export async function loadBookingView(bookingId: string): Promise<(BookingView &
     // the receipt can name it instead of hiding it inside the gateway fee.
     extraCharge: sumExtraCharges(orders),
     whatsapp: { optedIn: !!order?.whatsapp_opt_in, status: order?.whatsapp_status ?? null, to: maskNumber(order?.whatsapp_to) },
+    // Same test checkCompDeletable makes, and the same default: the column is NOT NULL DEFAULT
+    // 'SALE', but a row read through an older client can still arrive without it.
+    complimentary: isComp(booking.source),
     payment: {
       orderId: order?.razorpay_order_id ?? null,
       paymentId: order?.razorpay_payment_id ?? null,
@@ -922,6 +939,7 @@ export async function renderBookingPdf(bookingId: string): Promise<{ base64: str
     logoBase64: await fetchLogoBase64(baseUrl()),
     baseUrl: baseUrl(),
     payment: { ...view.payment, totalPaidPaise: view.totalPaidPaise, extraCharge: view.extraCharge },
+    complimentary: view.complimentary,
     signTicket,
   });
   return { base64, filename: `puneri-mallus-tickets-${view.id.split('-')[0]}.pdf` };

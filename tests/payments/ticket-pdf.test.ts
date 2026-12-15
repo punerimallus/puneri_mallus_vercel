@@ -72,6 +72,74 @@ describe('ticket PDF', () => {
     expect(doc.getNumberOfPages()).toBe(base.tickets.length + 2);
   });
 
+  describe('a complimentary booking', () => {
+    // Nothing was charged, so the receipt page came out as a column of zeroes headed RECEIPT,
+    // with a convenience-fee line and a note about gateway charges: a bill for nothing, handed
+    // to a guest. The passes and the terms are the whole document.
+    const comp: TicketPdfInput = {
+      ...base,
+      complimentary: true,
+      payment: undefined,
+      pointsApplied: 0,
+      tickets: base.tickets.map((t) => ({ ...t, unitPrice: 0, free: true })),
+    };
+
+    it('drops the receipt page and keeps the passes and the terms', async () => {
+      const doc = await buildTicketPdf(comp);
+      expect(doc.getNumberOfPages()).toBe(comp.tickets.length + 1);
+    });
+
+    it('prints nothing that reads as a bill', async () => {
+      const { drawn } = captureText();
+      await buildTicketPdf(comp);
+      const all = drawn.join('\n');
+      expect(all).not.toContain('RECEIPT');
+      expect(all).not.toContain('TOTAL PAID');
+      expect(all).not.toContain('Convenience fee');
+      expect(all).not.toContain('PAYMENT DETAILS');
+      expect(all).not.toContain('payment-gateway charges');
+    });
+
+    it('still prints every pass, its QR and the terms word for word', async () => {
+      const { drawn } = captureText();
+      const doc = await buildTicketPdf(comp);
+      const all = drawn.join(' ').replace(/\s+/g, ' ');
+      for (const t of comp.tickets) expect(all).toContain(t.ticketNumber);
+      expect(all).toContain('TERMS & CONDITIONS');
+      for (const term of TERMS) expect(all).toContain(term);
+      // One per pass plus the terms - the page the receipt used to occupy is gone, not blank.
+      expect(doc.getNumberOfPages()).toBe(comp.tickets.length + 1);
+    });
+
+    it('numbers its pages as if the receipt had never been there', async () => {
+      // The footer counts `totalPages`. Left at tickets + 2 it would print "Page 3 of 4" on a
+      // three-page document and send a guest hunting for a page that does not exist.
+      const { drawn } = captureText();
+      const doc = await buildTicketPdf(comp);
+      const pages = doc.getNumberOfPages();
+      expect(drawn.join('\n')).toContain(`Page ${pages} of ${pages}`);
+      expect(drawn.join('\n')).not.toContain(`of ${pages + 1}`);
+    });
+
+    it('does not tell the guest they purchased it', async () => {
+      const { drawn } = captureText();
+      await buildTicketPdf(comp);
+      const all = drawn.join(' ').replace(/\s+/g, ' ');
+      expect(all).not.toContain('By purchasing this ticket you accepted');
+      expect(all).toContain('These passes are issued subject to the following');
+    });
+
+    it('is off by default, so a sale never loses its receipt', async () => {
+      // The flag is the whole guard. A pass can cost nothing and still belong to a real sale -
+      // a hundred-percent coupon is a purchase with an order id - and that receipt must print.
+      const { drawn } = captureText();
+      const freeButSold = { ...base, tickets: base.tickets.map((t) => ({ ...t, unitPrice: 0, free: true, couponCode: 'ONHOUSE' })) };
+      const doc = await buildTicketPdf(freeButSold);
+      expect(doc.getNumberOfPages()).toBe(base.tickets.length + 2);
+      expect(drawn.join('\n')).toContain('RECEIPT');
+    });
+  });
+
   it('prints the same terms the buyer accepted at checkout, word for word', async () => {
     // The screen and the pass both render lib/events/terms.ts. If they can ever disagree, the
     // wording somebody actually agreed to is the one that loses an argument at the door.

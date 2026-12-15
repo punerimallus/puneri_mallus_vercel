@@ -38,11 +38,17 @@ const MAX_CLAIM = 50;
  *
  * Tried in order:
  *
- *   1. EMAIL, exactly as it always worked. A phone-account holder who has since added their
- *      real address to their profile is found here and nowhere else, which is why this is not
- *      verified against the auth identity — doing so would break the very case it serves.
+ *   1. AUTH EMAIL. The address the guest actually signs in with, read straight from auth.users
+ *      through a service-role-only function. This is the authoritative one, and it used to be
+ *      missing entirely: the lookup below reads `profiles`, which is a side table a row can be
+ *      absent from, and five accounts here have no profiles row at all. A guest whose account
+ *      was sitting right there was told their passes were not linked.
  *
- *   2. PHONE, verified. The profile row only nominates a candidate; the candidate is confirmed
+ *   2. PROFILE EMAIL, exactly as it always worked. A phone-account holder who has since added
+ *      their real address to their profile has it HERE and not in auth.users, so this still has
+ *      to be tried — it is the only thing that serves that case.
+ *
+ *   3. PHONE, verified. The profile row only nominates a candidate; the candidate is confirmed
  *      by reading its auth identity and checking the credential really is the ghost address for
  *      that number. Somebody who typed a VIP's number into their own profile is nominated and
  *      then rejected, because their credential is still their own number.
@@ -55,6 +61,15 @@ export async function findCompGuestAccount(input: {
   phone?: string | null;
 }): Promise<string | null> {
   const db = supabaseAdmin();
+
+  try {
+    // The address they sign in with. Exact match inside the function, no pattern matching.
+    const { data: authId } = await db.rpc('comp_account_by_email', { p_email: input.email });
+    if (authId) return String(authId);
+  } catch {
+    // The function may not be applied yet. Fall through: the lookups below are what the code
+    // did before it existed, so a missing migration costs accuracy and never the issue itself.
+  }
 
   try {
     // Narrowed in JS for the same reason the admin list is: `_` is a wildcard to ilike and an

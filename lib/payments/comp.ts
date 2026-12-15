@@ -20,6 +20,18 @@ export const MAX_NAME_LENGTH = 80;
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/;
 
+/**
+ * Was this booking given rather than sold?
+ *
+ * `ticket_bookings.source` is NOT NULL DEFAULT 'SALE' and checked to be 'SALE' or 'COMP', so a
+ * missing value means a row read through a client that did not ask for the column - which must
+ * read as a SALE, never a comp: everything keyed off this either destroys a record or omits a
+ * receipt, and both are worse to do to a sale than to leave undone on a comp.
+ */
+export function isComp(source: string | null | undefined): boolean {
+  return String(source || 'SALE').toUpperCase() === 'COMP';
+}
+
 /** Why a pass was given away. Shown in the box office so a free seat always has a reason. */
 export const COMP_REASONS = ['VIP', 'INVITEE', 'ARTIST', 'SPONSOR', 'CREW', 'MEDIA', 'OTHER'] as const;
 export type CompReason = (typeof COMP_REASONS)[number];
@@ -312,7 +324,7 @@ export interface CompDeletion {
  */
 export function checkCompDeletable(booking: CompBookingRow | null | undefined): CompDeletion {
   if (!booking) throw new PaymentInputError('That booking no longer exists.', 404);
-  if (String(booking.source || 'SALE').toUpperCase() !== 'COMP') {
+  if (!isComp(booking.source)) {
     throw new PaymentInputError(
       'That is a paid booking, not a complimentary pass. Use the void button on the pass instead — it keeps the record of the sale.',
       409,

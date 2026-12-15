@@ -18,6 +18,18 @@ export interface TicketPdfInput {
   /** Known payment details make the receipt exact. Optional: without them the receipt is derived from the passes. */
   payment?: { orderId?: string | null; paymentId?: string | null; totalPaidPaise?: number | null; extraCharge?: number | null; paidAt?: Date | string | null };
   /**
+   * A pass that was given, not sold: it prints no receipt page.
+   *
+   * Nothing was charged, so that page came out as a column of zeroes under the heading RECEIPT,
+   * with a convenience-fee line, a TOTAL PAID of 0 and a note explaining gateway charges - a
+   * bill for nothing, handed to a guest. The passes and the terms are the whole document here.
+   *
+   * Keyed on the booking's `source` and not on the prices, because a pass can cost nothing and
+   * still belong to a real sale: a hundred-percent coupon is a purchase, with an order id and a
+   * gateway record, and that receipt is worth printing.
+   */
+  complimentary?: boolean;
+  /**
    * Signs each pass QR so a hand-made one is refused at the gate. Injected rather than imported
    * so this module stays free of secrets and testable on its own; the server passes
    * `signTicket` from ticket-signature.ts. Without it the QR is unsigned, which is what
@@ -139,12 +151,14 @@ const wrap = (doc: Doc, text: string, width: number, maxLines: number): string[]
 
 /** Builds the e-ticket PDF: one page per pass, then a payment summary, then the terms. */
 export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
-  const { bookingId, purchaserEmail, event, tickets, pointsApplied, logoBase64, baseUrl, payment, signTicket } = input;
+  const { bookingId, purchaserEmail, event, tickets, pointsApplied, logoBase64, baseUrl, payment, signTicket, complimentary } = input;
   const doc = new jsPDF({ unit: 'mm', format: 'a4', compress: true });
   const ref = bookingId.split('-')[0].toUpperCase();
   const issued = payment?.paidAt ? formatIst(payment.paidAt) : formatIst(new Date());
-  // One page per pass, then the receipt, then the terms everyone agreed to at checkout.
-  const totalPages = tickets.length + 2;
+  // One page per pass, then the receipt, then the terms everyone agreed to at checkout. A
+  // complimentary booking has no receipt, so its terms page is the second-to-last number too -
+  // the footer reads `totalPages` for both, which is why it needs saying only once.
+  const totalPages = tickets.length + (complimentary ? 1 : 2);
 
   const title = pdfSafe(event?.title || 'Puneri Mallus Event').toUpperCase();
   const venue = pdfSafe(event?.location || 'Venue to be announced');
@@ -351,126 +365,130 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
     footer(doc, ref, index + 1, totalPages);
   }
 
-  // ---- payment summary -------------------------------------------------------------------------------
-  doc.addPage();
-  header(doc, logoBase64, 'RECEIPT', `Booking ${ref}`);
-  const receipt = buildReceipt(tickets, pointsApplied, payment?.totalPaidPaise, payment?.extraCharge ?? 0);
+  // ---- payment summary (sold bookings only) ---------------------------------------------------------
+  // A comp has no receipt: see `complimentary` on TicketPdfInput. The pass pages above and the
+  // terms below are the whole document, and the footer already counts the pages correctly.
+  if (!complimentary) {
+    doc.addPage();
+    header(doc, logoBase64, 'RECEIPT', `Booking ${ref}`);
+    const receipt = buildReceipt(tickets, pointsApplied, payment?.totalPaidPaise, payment?.extraCharge ?? 0);
 
-  let y = 56;
-  label(doc, 'EVENT', M, y);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(15);
-  doc.setTextColor(...INK);
-  const evLines = wrap(doc, title, CW, 2);
-  doc.text(evLines, M, y + 7, { lineHeightFactor: 1.2 });
-  y += 7 + evLines.length * 6.5;
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(10);
-  doc.setTextColor(...MUTED);
-  doc.text(`${dateText}   |   ${timeText}`, M, y + 2);
-  const recVenue = wrap(doc, venue, CW, 2);
-  doc.text(recVenue, M, y + 8, { lineHeightFactor: 1.25 });
-  y += 8 + recVenue.length * 5 + 10;
-
-  // table header
-  doc.setFillColor(...INK);
-  doc.rect(M, y, CW, 9, 'F');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(8);
-  doc.setTextColor(255, 255, 255);
-  doc.setCharSpace(0.4);
-  doc.text('PASS', M + 4, y + 5.9);
-  doc.text('QTY', M + 106, y + 5.9, { align: 'center' });
-  doc.text('RATE', M + 140, y + 5.9, { align: 'right' });
-  doc.text('AMOUNT', M + CW - 4, y + 5.9, { align: 'right' });
-  doc.setCharSpace(0);
-  y += 9;
-
-  doc.setFontSize(10);
-  receipt.lines.forEach((l, i) => {
-    if (i % 2 === 1) {
-      doc.setFillColor(...PANEL);
-      doc.rect(M, y, CW, 9, 'F');
-    }
+    let y = 56;
+    label(doc, 'EVENT', M, y);
     doc.setFont('helvetica', 'bold');
+    doc.setFontSize(15);
     doc.setTextColor(...INK);
-    doc.text(pdfSafe(l.name).toUpperCase(), M + 4, y + 6);
-    doc.setFont('helvetica', 'normal');
-    doc.text(String(l.qty), M + 106, y + 6, { align: 'center' });
-    doc.text(formatRupees(l.unitPrice), M + 140, y + 6, { align: 'right' });
-    doc.text(formatRupees(l.amount), M + CW - 4, y + 6, { align: 'right' });
-    y += 9;
-  });
-  doc.setDrawColor(...LINE);
-  doc.setLineWidth(0.3);
-  doc.line(M, y, W - M, y);
-  y += 4;
-
-  const row = (text: string, amount: string, color: [number, number, number] = INK) => {
+    const evLines = wrap(doc, title, CW, 2);
+    doc.text(evLines, M, y + 7, { lineHeightFactor: 1.2 });
+    y += 7 + evLines.length * 6.5;
     doc.setFont('helvetica', 'normal');
     doc.setFontSize(10);
     doc.setTextColor(...MUTED);
-    doc.text(text, M + 100, y + 5, { align: 'left' });
-    doc.setTextColor(...color);
-    doc.text(amount, M + CW - 4, y + 5, { align: 'right' });
-    y += 8;
-  };
-  row('Subtotal', formatRupees(receipt.subtotal));
-  if (receipt.pointsApplied > 0) row('Tribe Points applied', `- ${formatRupees(receipt.pointsApplied)}`, GREEN);
-  // Only ever set when the buyer paid below list — a discounted or waived upgrade, or a member
-  // rate. Without it the page ended on a total smaller than the subtotal above it.
-  if (receipt.adjustment > 0) row('Discount applied', `- ${formatRupees(receipt.adjustment)}`, GREEN);
-  // Added at the counter, so it is named rather than left inside the gateway's line.
-  if (receipt.extraCharge > 0) row('Additional charge', `+ ${formatRupees(receipt.extraCharge)}`);
-  row('Convenience fee (2.36%)', formatRupees(receipt.fee));
+    doc.text(`${dateText}   |   ${timeText}`, M, y + 2);
+    const recVenue = wrap(doc, venue, CW, 2);
+    doc.text(recVenue, M, y + 8, { lineHeightFactor: 1.25 });
+    y += 8 + recVenue.length * 5 + 10;
 
-  y += 2;
-  doc.setFillColor(...PANEL);
-  doc.setDrawColor(...LINE);
-  doc.roundedRect(M + 96, y, CW - 96, 15, 2.5, 2.5, 'FD');
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(9);
-  doc.setTextColor(...INK);
-  doc.setCharSpace(0.5);
-  doc.text('TOTAL PAID', M + 102, y + 9.4);
-  doc.setCharSpace(0);
-  doc.setFontSize(14);
-  doc.setTextColor(...RED);
-  doc.text(formatRupees(receipt.total), M + CW - 4, y + 10, { align: 'right' });
-  y += 28;
+    // table header
+    doc.setFillColor(...INK);
+    doc.rect(M, y, CW, 9, 'F');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(8);
+    doc.setTextColor(255, 255, 255);
+    doc.setCharSpace(0.4);
+    doc.text('PASS', M + 4, y + 5.9);
+    doc.text('QTY', M + 106, y + 5.9, { align: 'center' });
+    doc.text('RATE', M + 140, y + 5.9, { align: 'right' });
+    doc.text('AMOUNT', M + CW - 4, y + 5.9, { align: 'right' });
+    doc.setCharSpace(0);
+    y += 9;
 
-  // payment details
-  label(doc, 'PAYMENT DETAILS', M, y);
-  y += 5;
-  doc.setDrawColor(...LINE);
-  doc.line(M, y, W - M, y);
-  const detail = (k: string, v: string | null | undefined, x: number, yy: number) => {
-    if (!v) return;
-    label(doc, k, x, yy);
-    doc.setFont('courier', 'bold');
-    doc.setFontSize(9.5);
+    doc.setFontSize(10);
+    receipt.lines.forEach((l, i) => {
+      if (i % 2 === 1) {
+        doc.setFillColor(...PANEL);
+        doc.rect(M, y, CW, 9, 'F');
+      }
+      doc.setFont('helvetica', 'bold');
+      doc.setTextColor(...INK);
+      doc.text(pdfSafe(l.name).toUpperCase(), M + 4, y + 6);
+      doc.setFont('helvetica', 'normal');
+      doc.text(String(l.qty), M + 106, y + 6, { align: 'center' });
+      doc.text(formatRupees(l.unitPrice), M + 140, y + 6, { align: 'right' });
+      doc.text(formatRupees(l.amount), M + CW - 4, y + 6, { align: 'right' });
+      y += 9;
+    });
+    doc.setDrawColor(...LINE);
+    doc.setLineWidth(0.3);
+    doc.line(M, y, W - M, y);
+    y += 4;
+
+    const row = (text: string, amount: string, color: [number, number, number] = INK) => {
+      doc.setFont('helvetica', 'normal');
+      doc.setFontSize(10);
+      doc.setTextColor(...MUTED);
+      doc.text(text, M + 100, y + 5, { align: 'left' });
+      doc.setTextColor(...color);
+      doc.text(amount, M + CW - 4, y + 5, { align: 'right' });
+      y += 8;
+    };
+    row('Subtotal', formatRupees(receipt.subtotal));
+    if (receipt.pointsApplied > 0) row('Tribe Points applied', `- ${formatRupees(receipt.pointsApplied)}`, GREEN);
+    // Only ever set when the buyer paid below list — a discounted or waived upgrade, or a member
+    // rate. Without it the page ended on a total smaller than the subtotal above it.
+    if (receipt.adjustment > 0) row('Discount applied', `- ${formatRupees(receipt.adjustment)}`, GREEN);
+    // Added at the counter, so it is named rather than left inside the gateway's line.
+    if (receipt.extraCharge > 0) row('Additional charge', `+ ${formatRupees(receipt.extraCharge)}`);
+    row('Convenience fee (2.36%)', formatRupees(receipt.fee));
+
+    y += 2;
+    doc.setFillColor(...PANEL);
+    doc.setDrawColor(...LINE);
+    doc.roundedRect(M + 96, y, CW - 96, 15, 2.5, 2.5, 'FD');
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(9);
     doc.setTextColor(...INK);
-    doc.text(pdfSafe(v), x, yy + 5.5);
-  };
-  detail('ORDER ID', payment?.orderId, M, y + 8);
-  detail('PAYMENT ID', payment?.paymentId, M + 90, y + 8);
-  label(doc, 'PAID ON', M, y + 24);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10);
-  doc.setTextColor(...INK);
-  doc.text(issued || '-', M, y + 29.5);
-  label(doc, 'PURCHASER', M + 90, y + 24);
-  doc.setFont('helvetica', 'bold');
-  doc.setFontSize(10);
-  doc.setTextColor(...INK);
-  doc.text(wrap(doc, pdfSafe(purchaserEmail), 80, 1), M + 90, y + 29.5);
+    doc.setCharSpace(0.5);
+    doc.text('TOTAL PAID', M + 102, y + 9.4);
+    doc.setCharSpace(0);
+    doc.setFontSize(14);
+    doc.setTextColor(...RED);
+    doc.text(formatRupees(receipt.total), M + CW - 4, y + 10, { align: 'right' });
+    y += 28;
 
-  doc.setFont('helvetica', 'normal');
-  doc.setFontSize(8);
-  doc.setTextColor(...MUTED);
-  doc.text('This receipt confirms your booking. The convenience fee covers payment-gateway charges and applicable taxes.', M, y + 44);
+    // payment details
+    label(doc, 'PAYMENT DETAILS', M, y);
+    y += 5;
+    doc.setDrawColor(...LINE);
+    doc.line(M, y, W - M, y);
+    const detail = (k: string, v: string | null | undefined, x: number, yy: number) => {
+      if (!v) return;
+      label(doc, k, x, yy);
+      doc.setFont('courier', 'bold');
+      doc.setFontSize(9.5);
+      doc.setTextColor(...INK);
+      doc.text(pdfSafe(v), x, yy + 5.5);
+    };
+    detail('ORDER ID', payment?.orderId, M, y + 8);
+    detail('PAYMENT ID', payment?.paymentId, M + 90, y + 8);
+    label(doc, 'PAID ON', M, y + 24);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(...INK);
+    doc.text(issued || '-', M, y + 29.5);
+    label(doc, 'PURCHASER', M + 90, y + 24);
+    doc.setFont('helvetica', 'bold');
+    doc.setFontSize(10);
+    doc.setTextColor(...INK);
+    doc.text(wrap(doc, pdfSafe(purchaserEmail), 80, 1), M + 90, y + 29.5);
 
-  footer(doc, ref, totalPages - 1, totalPages);
+    doc.setFont('helvetica', 'normal');
+    doc.setFontSize(8);
+    doc.setTextColor(...MUTED);
+    doc.text('This receipt confirms your booking. The convenience fee covers payment-gateway charges and applicable taxes.', M, y + 44);
+
+    footer(doc, ref, totalPages - 1, totalPages);
+  }
 
   // ---- terms and conditions ---------------------------------------------------------------------------
   // The same list, word for word, that the buyer ticked to accept before the box office opened
@@ -483,7 +501,15 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
   doc.setFont('helvetica', 'normal');
   doc.setFontSize(9);
   doc.setTextColor(...MUTED);
-  doc.text('By purchasing this ticket you accepted the following. Please read them before you travel.', M, 54);
+  // Nobody purchased a comp, so it cannot say they did - and the terms still bind whoever walks
+  // in on it. The list itself is untouched: only the sentence introducing it changes.
+  doc.text(
+    complimentary
+      ? 'These passes are issued subject to the following. Please read them before you travel.'
+      : 'By purchasing this ticket you accepted the following. Please read them before you travel.',
+    M,
+    54,
+  );
 
   let ty = 64;
   TERMS.forEach((term, i) => {
