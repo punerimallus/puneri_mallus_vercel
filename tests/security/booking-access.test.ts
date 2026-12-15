@@ -13,13 +13,13 @@ let booking: any = null;
  * re-stating what it believes the function does.
  */
 type Row = Record<string, string | null>;
-const store: { comp_ticket_grants: Row[]; ticket_bookings: Row[] } = { comp_ticket_grants: [], ticket_bookings: [] };
+const store: { comp_ticket_grants: Row[]; ticket_bookings: Row[]; profiles: Row[] } = { comp_ticket_grants: [], ticket_bookings: [], profiles: [] };
 
 class FakeQuery {
   private op: 'select' | 'update' = 'select';
   private patch: Row = {};
   private tests: ((r: Row) => boolean)[] = [];
-  constructor(private table: 'comp_ticket_grants' | 'ticket_bookings') {}
+  constructor(private table: 'comp_ticket_grants' | 'ticket_bookings' | 'profiles') {}
   select() { return this; }
   limit() { return this; }
   update(p: Row) { this.op = 'update'; this.patch = p; return this; }
@@ -30,11 +30,13 @@ class FakeQuery {
     this.tests.push((r) => String(r[col] ?? '').toLowerCase() === String(val).toLowerCase());
     return this;
   }
-  then(resolve: (v: { data: Row[]; error: null }) => void) {
+  private rows() {
     const rows = store[this.table].filter((r) => this.tests.every((t) => t(r)));
     if (this.op === 'update') for (const r of rows) Object.assign(r, this.patch);
-    resolve({ data: rows.map((r) => ({ ...r })), error: null });
+    return rows.map((r) => ({ ...r }));
   }
+  async maybeSingle() { return { data: this.rows()[0] ?? null, error: null }; }
+  then(resolve: (v: { data: Row[]; error: null }) => void) { resolve({ data: this.rows(), error: null }); }
 }
 
 vi.mock('next/headers', () => ({ cookies: async () => ({ get: () => undefined }) }));
@@ -43,7 +45,7 @@ vi.mock('@/lib/admin', () => ({ checkAdminAccess: async () => ({ isAdmin, user }
 vi.mock('@/lib/payments/server', () => ({
   loadBookingView: vi.fn(async (id: string) => (typeof booking === 'function' ? booking(id) : booking)),
   renderBookingPdf: vi.fn(async () => ({ base64: Buffer.from('%PDF-x').toString('base64'), filename: 'x.pdf' })),
-  supabaseAdmin: () => ({ from: (t: 'comp_ticket_grants' | 'ticket_bookings') => new FakeQuery(t) }),
+  supabaseAdmin: () => ({ from: (t: 'comp_ticket_grants' | 'ticket_bookings' | 'profiles') => new FakeQuery(t) }),
 }));
 vi.mock('@/lib/mongodb', () => ({ default: Promise.resolve({ db: () => ({ collection: () => ({ findOne: async () => ({ image: 'p.png' }) }) }) }) }));
 
@@ -51,7 +53,7 @@ const mkBooking = (userId: string | null) => ({ id: 'b1', userId, email: 'a@b.c'
 
 beforeEach(() => {
   user = null; isAdmin = false; booking = mkBooking('owner');
-  store.comp_ticket_grants = []; store.ticket_bookings = [];
+  store.comp_ticket_grants = []; store.ticket_bookings = []; store.profiles = [];
 });
 
 describe('ticket booking + pdf access', () => {
@@ -152,17 +154,39 @@ describe('a comp guest signing in with the number their passes went to', () => {
     expect(store.ticket_bookings[0].user_id).toBeNull();
   });
 
-  it('still works for a guest whose account is a real email address', async () => {
+  it('works for a membership account too, by the number on its profile', async () => {
+    // These twelve have a real address and no ghost, but they sign in by phone like everybody
+    // else, so the number on their profile is what their passes are matched against. Their
+    // address is NOT consulted: there is no email login for it to prove anything about.
     issueComp({ email: 'vip@gmail.com' });
+    store.profiles.push({ id: 'guest-account', phone_number: `+91${PHONE}` });
     user = { id: 'guest-account', email: 'vip@gmail.com' };
 
     expect((await open()).status).toBe(200);
     expect(store.ticket_bookings[0].user_id).toBe('guest-account');
   });
 
-  it('is case-insensitive about the address, as a credential may be stored either way', async () => {
+  it('gives a membership account nothing when its profile holds a different number', async () => {
     issueComp({ email: 'vip@gmail.com' });
-    user = { id: 'guest-account', email: 'VIP@Gmail.com' };
+    store.profiles.push({ id: 'guest-account', phone_number: '+919876543210' });
+    user = { id: 'guest-account', email: 'vip@gmail.com' };
+
+    expect((await open()).status).toBe(404);
+    expect(store.ticket_bookings[0].user_id).toBeNull();
+  });
+
+  it('gives nothing on the address alone, however exactly it matches', async () => {
+    // The regression that put a real guest's pass into an account no phone login could open.
+    issueComp({ email: 'vip@gmail.com' });
+    user = { id: 'guest-account', email: 'vip@gmail.com' };
+
+    expect((await open()).status).toBe(404);
+    expect(store.ticket_bookings[0].user_id).toBeNull();
+  });
+
+  it('reads a ghost credential whatever case it is stored in', async () => {
+    issueComp();
+    user = { id: 'guest-account', email: `${PHONE}@PuneriMallus.com` };
 
     expect((await open()).status).toBe(200);
   });

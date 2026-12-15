@@ -153,11 +153,11 @@ export async function POST(req: Request) {
     // Note this is the BOOKING's owner only: the seats were reserved with no user, so a comp
     // still does not eat into what that account is allowed to buy.
     //
-    // Matched on the email, then on the PHONE — which matters far more than it sounds, because
-    // 1,096 of the 1,111 accounts here were created by phone and carry no real address at all.
-    // The email alone reaches fifteen of them. A guest who has never signed in is found by
-    // neither, and claims the passes himself the moment he does.
-    const guestAccountId = await findCompGuestAccount({ email: clean.guestEmail, phone: clean.guestPhone });
+    // Matched on the PHONE and nothing else: it is the only thing a guest can sign in with, so
+    // it is the only thing that can say which account they will find their passes in. The email
+    // on the grant is where the PDF goes. A guest with no account yet is found by neither, and
+    // claims the passes himself the moment that number first signs in.
+    const guestAccountId = await findCompGuestAccount({ phone: clean.guestPhone });
 
     // --- The booking ----------------------------------------------------------------------
     // Same table and same shape as a sold booking, so the gate and the PDF need no special

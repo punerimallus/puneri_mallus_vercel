@@ -11,23 +11,27 @@
 //   findCompGuestAccount   at issue time, when the guest already has an account
 //   claimCompBookings      on their next signed-in page load, for everyone else
 //
-// ON WHAT COUNTS AS PROOF, because this is the whole risk of the feature:
+// THE PHONE NUMBER IS THE IDENTITY. There is no email login for a guest: the gate takes a
+// number, resolves it to an account and signs in. An address on a grant is a delivery detail
+// for the PDF and proves nothing about who is asking, so neither function below consults one.
+// Keying on an address put passes into accounts that no phone login could ever open.
 //
-// Attaching a booking to an account is a transfer of a real, scannable pass. The only thing
-// trusted here is the AUTH EMAIL — the credential the person signed in with. `profiles` is
-// never trusted: its RLS lets a user update their own row with no WITH CHECK, and the profile
-// page writes `phone_number` and `email` straight from a form, so both are self-asserted. If a
-// claim were keyed on `profiles.phone_number`, stealing a VIP's passes would be a matter of
-// typing their number into your own profile.
+// A number resolves to an account two ways, and both are honoured:
 //
-// A phone account's credential is `<mobile>@punerimallus.com`, which exists only because
-// Firebase verified an OTP on that number, and which cannot be moved to another number because
-// Supabase posts a confirmation link to the new address and nothing receives mail at one of
-// these. Every one of the 1,116 accounts on this database has a confirmed email, and the three
-// pending email changes prove confirmation is actually enforced.
+//   the ghost    `<mobile>@punerimallus.com`, the credential the gate creates the first time a
+//                number is used, which exists only because Firebase verified an OTP on it.
+//                1,119 of the 1,135 accounts here are this.
+//   the profile  `profiles.phone_number`, the column `get_auth_email_by_phone` reads to decide
+//                where a phone login lands. The twelve accounts with a real address are
+//                reachable only this way.
+//
+// The second is self-asserted — no WITH CHECK, written straight from the profile form. That is
+// a real hole, and it is the LOGIN's hole: typing a number already signs you in as whatever
+// account the column names, so anyone who can steal passes this way can steal the account
+// outright. Being stricter here than the front door protected nothing and only hid passes from
+// the guests they were issued to. It closes by verifying the OTP server-side, not here.
 
 import { compIdentityOf, compPhone, phoneGhostEmail } from './comp';
-import { sameEmail } from '@/lib/email-match';
 import { supabaseAdmin } from './server';
 
 /** Never claim more than this in one go: a sane bound on a query driven by someone's identity. */
@@ -36,75 +40,71 @@ const MAX_CLAIM = 50;
 /**
  * The account a comp should be filed under, if the guest has one.
  *
- * Tried in order:
+ * KEYED ON THE PHONE, AND ONLY THE PHONE, because the phone number is the only thing anybody
+ * can sign in with. The gate takes a number, resolves it to an account and signs in; there is
+ * no email login for a guest. An address on a grant is a delivery detail for the PDF, nothing
+ * more, so it must not decide who owns a pass: filing passes under an address would put them in
+ * an account the guest cannot reach, which is exactly what happened before this was rewritten.
  *
- *   1. AUTH EMAIL. The address the guest actually signs in with, read straight from auth.users
- *      through a service-role-only function. This is the authoritative one, and it used to be
- *      missing entirely: the lookup below reads `profiles`, which is a side table a row can be
- *      absent from, and five accounts here have no profiles row at all. A guest whose account
- *      was sitting right there was told their passes were not linked.
+ * Tried in order, and both of these are "the account that number logs into":
  *
- *   2. PROFILE EMAIL, exactly as it always worked. A phone-account holder who has since added
- *      their real address to their profile has it HERE and not in auth.users, so this still has
- *      to be tried — it is the only thing that serves that case.
+ *   1. THE GHOST. `<mobile>@punerimallus.com` is the credential the gate creates for a number
+ *      the first time it is used, and it exists only because Firebase verified an OTP on that
+ *      number. 1,119 of the 1,135 accounts here are this. Read from auth.users through a
+ *      service-role-only function, matched exactly.
  *
- *   3. PHONE, verified. The profile row only nominates a candidate; the candidate is confirmed
- *      by reading its auth identity and checking the credential really is the ghost address for
- *      that number. Somebody who typed a VIP's number into their own profile is nominated and
- *      then rejected, because their credential is still their own number.
+ *   2. THE PROFILE THAT HOLDS THE NUMBER. The remaining accounts that a phone login can reach
+ *      are the twelve with a real address, whose number lives in `profiles.phone_number` — the
+ *      column `get_auth_email_by_phone` reads to decide where a phone login lands. Matched here
+ *      for the same reason: wherever that number signs in, that is where its passes belong.
+ *
+ * ON TRUSTING `profiles.phone_number`, which the previous version refused to do:
+ *
+ * It is self-asserted. Its RLS has no WITH CHECK and the profile page writes it straight from a
+ * form, so somebody can type a VIP's number into their own row. The previous version therefore
+ * nominated a candidate from it and then rejected any whose credential was not the ghost — and
+ * so could never find those twelve at all.
+ *
+ * That strictness bought nothing. THE LOGIN ALREADY TRUSTS THIS COLUMN: typing a number sends
+ * the gate to `get_auth_email_by_phone`, which reads `profiles.phone_number` and signs the
+ * caller in as whatever account it names. Anyone able to steal passes this way can already
+ * steal the whole account, so a comp lookup that is stricter than the front door protects
+ * nothing and hides passes from the people they were issued to. The hole is in the login, and
+ * it closes by verifying the OTP server-side — not here.
  *
  * Returns null rather than throwing: a comp that cannot be filed against an account is still a
- * perfectly good comp, and it will be claimed the moment the guest signs in.
+ * perfectly good comp, and claimCompBookings attaches it the moment that number signs in.
  */
 export async function findCompGuestAccount(input: {
-  email: string;
   phone?: string | null;
 }): Promise<string | null> {
   const db = supabaseAdmin();
-
-  try {
-    // The address they sign in with. Exact match inside the function, no pattern matching.
-    const { data: authId } = await db.rpc('comp_account_by_email', { p_email: input.email });
-    if (authId) return String(authId);
-  } catch {
-    // The function may not be applied yet. Fall through: the lookups below are what the code
-    // did before it existed, so a missing migration costs accuracy and never the issue itself.
-  }
-
-  try {
-    // Narrowed in JS for the same reason the admin list is: `_` is a wildcard to ilike and an
-    // ordinary character in an email address, and `%` — which the address validator allows
-    // through — matches everybody. Filing a guest's passes under a stranger's account because
-    // of a pattern character is not a failure anyone would think to look for.
-    const { data: byEmail } = await db
-      .from('profiles')
-      .select('id, email')
-      .ilike('email', input.email)
-      .limit(5);
-
-    const exact = (byEmail || []).find((r) => sameEmail((r as { email: string }).email, input.email));
-    if (exact) return String((exact as { id: string }).id);
-  } catch {
-    // Fall through to the phone. A lookup failure must not cost the guest their account link.
-  }
-
   const ghost = phoneGhostEmail(input.phone);
   const phone = compPhone(input.phone);
   if (!ghost || !phone) return null;
 
   try {
+    // Exact match inside the function, no pattern matching.
+    const { data: authId } = await db.rpc('comp_account_by_email', { p_email: ghost });
+    if (authId) return String(authId);
+  } catch {
+    // Fall through. A lookup failure must not cost the guest their link, and the claim on their
+    // next sign-in catches anything missed here.
+  }
+
+  try {
     // Bounded: phone_number carries no unique constraint, so a spoofer could otherwise make
-    // this loop as long as they liked.
+    // this list as long as they liked. Oldest first, so a late arrival typing someone else's
+    // number cannot jump the queue for passes already issued to the real holder.
     const { data: candidates } = await db
       .from('profiles')
-      .select('id')
+      .select('id, created_at')
       .eq('phone_number', `+91${phone}`)
+      .order('created_at', { ascending: true })
       .limit(5);
 
-    for (const c of candidates || []) {
-      const { data } = await supabaseAdmin().auth.admin.getUserById(String(c.id));
-      if (String(data?.user?.email || '').trim().toLowerCase() === ghost) return String(c.id);
-    }
+    const first = (candidates || [])[0] as { id: string } | undefined;
+    if (first) return String(first.id);
   } catch {
     return null;
   }
@@ -114,12 +114,25 @@ export async function findCompGuestAccount(input: {
 /**
  * Hand a signed-in person the complimentary passes that were issued to them.
  *
- * Runs on their own authenticated requests, keyed on their own credential, so it needs nothing
- * from the caller but the session. Three guards keep it honest, and all three matter:
+ * Runs on their own authenticated requests, keyed on their own session. Three guards keep it
+ * honest, and all three matter:
  *
  *   source = 'COMP'    a sold pass can never be moved by this, whatever anyone's identity says
  *   user_id is null    an owned booking is never taken off its owner; the first claim wins
- *   identity           the number or address came from the auth email, not from a form
+ *   the phone          matched against the number the grant was issued to, never an address
+ *
+ * THE SESSION IS RESOLVED TO A PHONE NUMBER, two ways, because a phone login can land in two
+ * kinds of account:
+ *
+ *   a ghost session    the number is the credential itself, `<mobile>@punerimallus.com`
+ *   any other session  the number is read from this user's own profile row
+ *
+ * The second is read by id — this person's own row, the one their session already entitles
+ * them to write — so it adds no reachable surface: they could put any number there themselves.
+ * See findCompGuestAccount for why that is acceptable, and where the real hole is.
+ *
+ * Email is deliberately not consulted. There is no email login, so an address proves nothing
+ * about who is asking, and keying on one filed passes into accounts nobody could open.
  *
  * Returns the booking ids actually claimed — the ones the UPDATE really changed, not the ones
  * that matched — so a caller can tell whether anything moved. Never throws: this runs in front
@@ -130,18 +143,29 @@ export async function claimCompBookings(user: {
   id: string;
   email?: string | null;
 }): Promise<string[]> {
-  const { phone, email } = compIdentityOf(user.email);
-  if (!phone && !email) return [];
-
   try {
     const db = supabaseAdmin();
 
-    // guest_phone is stored as compPhone() leaves it — bare ten digits — and guest_email is
-    // stored lower-cased, so both of these are exact matches rather than patterns.
-    const query = db.from('comp_ticket_grants').select('booking_id').limit(MAX_CLAIM);
-    const { data: grants } = phone
-      ? await query.eq('guest_phone', phone)
-      : await query.eq('guest_email', email!);
+    // The ghost carries the number in the credential. Anything else is a real address, so ask
+    // that account's own profile for the number its phone login resolves through.
+    let { phone } = compIdentityOf(user.email);
+    if (!phone) {
+      const { data: profile } = await db
+        .from('profiles')
+        .select('phone_number')
+        .eq('id', user.id)
+        .maybeSingle();
+      phone = compPhone((profile as { phone_number?: string | null } | null)?.phone_number);
+    }
+    if (!phone) return [];
+
+    // guest_phone is stored as compPhone() leaves it — bare ten digits — so this is an exact
+    // match rather than a pattern.
+    const { data: grants } = await db
+      .from('comp_ticket_grants')
+      .select('booking_id')
+      .eq('guest_phone', phone)
+      .limit(MAX_CLAIM);
 
     const ids = (grants || []).map((g) => String((g as { booking_id: string }).booking_id)).filter(Boolean);
     if (!ids.length) return [];
