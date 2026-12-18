@@ -12,7 +12,8 @@ import {
   TicketCategory,
 } from '@/lib/payments/pricing';
 import { CartLine, EventSnapshot, PaymentInputError, PaymentType } from '@/lib/payments/types';
-import { normalizeCode, type Coupon } from '@/lib/payments/coupons';
+import { couponError, couponPhoneAllows, normalizeCode, type Coupon } from '@/lib/payments/coupons';
+import { credentialPhone } from '@/lib/payments/identity';
 import type { TicketBundle } from '@/lib/payments/pricing';
 import { HOLD_TTL_SECONDS, reservationMessage } from '@/lib/payments/inventory';
 import { asMarkerDb, checkSchema, SCHEMA_BEHIND_MESSAGE } from '@/lib/payments/schema-check';
@@ -293,7 +294,30 @@ export async function POST(req: Request) {
           userId: user.id,
           eventId,
           email: receiptEmail,
+          // A PERSONAL coupon is checked against this and nothing else: the ten digits of the
+          // address the session was signed in with. Not profile.phone_number — that is written
+          // from the profile form, RLS on `profiles` has no WITH CHECK, and a coupon guarded by
+          // it could be taken by anyone willing to type the owner's number into their own
+          // profile. Null here (an account that signed in with a real address) is refused by
+          // any bound coupon, which is the intended answer rather than an oversight.
+          phone: credentialPhone(user.email),
         });
+
+        // Checked AGAIN, here, against the row that came back.
+        //
+        // Not belt-and-braces. claim_coupon only learned about p_phone in
+        // 20261218_coupon_phone_binding.sql, and claimCoupon falls back to the old
+        // five-argument form when that migration has not been applied yet — so during a deploy
+        // window the database check is simply not there. The preview endpoint refuses a coupon
+        // that is not yours, but the preview is a courtesy: nothing stops a crafted request
+        // POSTing a code straight to this route and skipping it.
+        //
+        // Throwing rather than returning, so the catch below hands back the seats AND the
+        // coupon use. Returning here would leave the code marked spent by somebody who was
+        // never allowed it, and its rightful owner told it was already used.
+        if (!couponPhoneAllows(claimedCoupon, user.email)) {
+          throw couponError('COUPON_NOT_YOURS')!;
+        }
       }
 
       // An agent sale is priced as a STRANGER's purchase, not as the volunteer's own.

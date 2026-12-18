@@ -15,6 +15,7 @@ import { formatAmount } from '@/lib/payments/format';
 import { MAX_CODE_LENGTH, MAX_FREE_QTY, couponAvailability, normalizeCode } from '@/lib/payments/coupons';
 import { seatsLeft } from '@/lib/payments/seats';
 import { publiclyListed } from '@/lib/payments/comp';
+import { compPhone } from '@/lib/payments/identity';
 
 interface Coupon {
   id: string;
@@ -32,6 +33,8 @@ interface Coupon {
   active: boolean;
   expires_at: string | null;
   note: string | null;
+  /** Set on a PERSONAL coupon: only the account signing in with this number may use it. */
+  phone_number: string | null;
 }
 
 interface Redemption {
@@ -54,7 +57,7 @@ const blank = {
   code: '', kind: 'DISCOUNT', scope: 'INDIVIDUAL',
   discountType: 'PERCENT', discountValue: '',
   freeCategoryId: '', freeQty: 1,
-  maxUses: '', perAccountUses: 1, expiresAt: '', note: '',
+  maxUses: '', perAccountUses: 1, expiresAt: '', note: '', phoneNumber: '',
 };
 
 export default function CouponManager({ eventId, categories }: Props) {
@@ -112,10 +115,20 @@ export default function CouponManager({ eventId, categories }: Props) {
       perAccountUses: c.per_account_uses ?? 1,
       expiresAt: c.expires_at ? String(c.expires_at).slice(0, 16) : '',
       note: c.note || '',
+      phoneNumber: c.phone_number || '',
     });
     setEditingId(c.id);
     setOpen(true);
   };
+
+  /**
+   * The number this coupon is made out to, once it is a whole one.
+   *
+   * Run through the SAME compPhone the server and the database use, so what the admin is
+   * promised on this card is exactly what will be stored and exactly what a sign-in is
+   * compared against. A half-typed number is not a binding and must not read as one.
+   */
+  const personalPhone = compPhone(form.phoneNumber);
 
   const givesDiscount = form.kind === 'DISCOUNT' || form.kind === 'BOTH';
   const givesFree = form.kind === 'FREE_TICKET' || form.kind === 'BOTH';
@@ -206,7 +219,12 @@ export default function CouponManager({ eventId, categories }: Props) {
   const canSave = normalizeCode(form.code).length >= 3
     && (!givesDiscount || Number(form.discountValue) > 0)
     && (!givesFree || (!!form.freeCategoryId && Number(form.freeQty) >= 1))
-    && !tooFewSeats;
+    && !tooFewSeats
+    // Half a number is not a binding. Saving one would create a code nobody on earth can use:
+    // the server stores null for anything that is not a whole mobile, so the coupon would
+    // silently become a bearer code the admin believes is personal — the one failure here that
+    // is worse than a refusal, because it is invisible.
+    && (form.phoneNumber === '' || personalPhone !== null);
 
   if (loading) {
     return <div className="py-10 flex justify-center"><Loader2 className="animate-spin text-brandRed" size={22} /></div>;
@@ -336,6 +354,48 @@ export default function CouponManager({ eventId, categories }: Props) {
               <input type="number" min={1} value={form.perAccountUses}
                 onChange={(e) => setForm({ ...form, perAccountUses: Number(e.target.value) })} className={input} />
             </div>
+            {/* A coupon made out to ONE person.
+                Sits with the usage caps rather than at the top, because that is what it is: the
+                narrowest possible limit on who may spend it. Blank is the ordinary bearer code
+                and the default, so nothing changes for the codes already in circulation. */}
+            <div className="space-y-1.5 sm:col-span-2">
+              <label className={lab}>Only this phone number (blank = anyone)</label>
+              <input
+                inputMode="numeric"
+                value={form.phoneNumber}
+                placeholder="9890122274"
+                maxLength={10}
+                onChange={(e) => {
+                  const digits = e.target.value.replace(/\D/g, '').slice(0, 10);
+                  setForm({
+                    ...form,
+                    phoneNumber: digits,
+                    // Filled in only when it is still blank, never over a number already typed.
+                    // A personal coupon is essentially always one-time, and an admin who has
+                    // said otherwise on purpose should not have it quietly undone.
+                    maxUses: digits.length === 10 && form.maxUses === '' ? '1' : form.maxUses,
+                  });
+                }}
+                className={input}
+              />
+              {/* Covers BOTH ways a typed number fails, because Save is blocked for both and a
+                  card that explained only one would leave an admin staring at a dead button:
+                  too few digits, and ten digits that are not a mobile (6-9 to start). */}
+              {form.phoneNumber.length > 0 && !personalPhone && (
+                <p className="text-[9px] font-bold uppercase tracking-widest text-amber-500">
+                  {form.phoneNumber.length < 10
+                    ? `Needs all 10 digits — ${10 - form.phoneNumber.length} to go`
+                    : 'An Indian mobile starts with 6, 7, 8 or 9'}
+                </p>
+              )}
+              {personalPhone && (
+                <p className="text-[9px] font-bold uppercase tracking-widest text-green-400 leading-relaxed">
+                  Only the account that signs in with {personalPhone} can use this code.
+                  Anyone else who types it is told it was issued to a different number.
+                </p>
+              )}
+            </div>
+
             <div className="space-y-1.5">
               <label className={lab}>Expires (blank = never)</label>
               <input type="datetime-local" value={form.expiresAt}
@@ -391,6 +451,15 @@ export default function CouponManager({ eventId, categories }: Props) {
                     <span className="px-2.5 py-1 rounded-lg border border-white/10 text-zinc-400">
                       {c.uses || 0} used{left !== null ? ` · ${left} left` : ''}
                     </span>
+                    {/* The number in full, not masked.
+                        This is the admin's own register of who they gave what to, behind the
+                        admin guard, and a code reading "Only 98901•••74" is useless for the one
+                        question it gets asked: "which of these is Priya's?" */}
+                    {compPhone(c.phone_number) && (
+                      <span className="px-2.5 py-1 rounded-lg border border-green-500/30 bg-green-500/10 text-green-400">
+                        Only {compPhone(c.phone_number)}
+                      </span>
+                    )}
                     {c.event_id == null && <span className="px-2.5 py-1 rounded-lg border border-white/10 text-zinc-500">All events</span>}
                     {expired && <span className="px-2.5 py-1 rounded-lg border border-amber-500/30 text-amber-400">Expired</span>}
                     {left === 0 && <span className="px-2.5 py-1 rounded-lg border border-amber-500/30 text-amber-400">Used up</span>}

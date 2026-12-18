@@ -23,6 +23,8 @@ type View = {
   pointsApplied: number; totalPaidPaise: number | null; extraCharge?: number;
   payment: { orderId: string | null; paymentId: string | null; paidAt: string | null };
   whatsapp?: { optedIn: boolean; status: 'SENT' | 'FAILED' | 'SKIPPED' | null; to: string };
+  /** Given, not sold (`ticket_bookings.source` is COMP). No payment summary is shown for one. */
+  complimentary?: boolean;
 };
 
 const STATUS_STYLE: Record<Pass['status'], { label: string; cls: string }> = {
@@ -236,7 +238,12 @@ export default function TicketSuccessPage({ params }: { params: Promise<{ bookin
           </div>
         </div>
 
-        {/* Receipt */}
+        {/* Receipt.
+            Not on a given pass. Nothing was charged, so this block came out as a column of
+            zeroes under "Payment summary" ending in "Total paid ₹0" — the same bill-for-nothing
+            the PDF stopped printing and the email stopped stating. All three read the booking's
+            own source, so they can never disagree about whether a pass was sold. */}
+        {!view.complimentary && (
         <div className="mt-8 bg-zinc-950 border border-white/10 rounded-3xl p-6 animate-in slide-in-from-bottom-8 duration-700 delay-300">
           <p className="text-[10px] font-black uppercase tracking-[0.2em] text-zinc-500 mb-4">Payment summary</p>
           <div className="space-y-2 text-xs">
@@ -257,6 +264,7 @@ export default function TicketSuccessPage({ params }: { params: Promise<{ bookin
             </p>
           )}
         </div>
+        )}
 
         {/* Actions */}
         <div className="mt-8 space-y-3 text-center">

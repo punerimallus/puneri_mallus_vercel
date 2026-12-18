@@ -419,6 +419,46 @@ describe("the event's own points, on the pass", () => {
     expect(all).not.toContain('COMPLIMENTARY -');
   });
 
+  it('calls an ADMIN-ISSUED pass admin generated, not complimentary', async () => {
+    // What the box office asked for, and the honest word: nobody bought this pass and nobody
+    // typed a code — the box office made it. The guest, the gate and whoever the pass is
+    // forwarded to all read the same thing.
+    const { drawn } = captureText();
+    await buildTicketPdf({
+      ...base,
+      complimentary: true,
+      tickets: [{ categoryName: 'ACCESS PASS', ticketNumber: 'AP-004', unitPrice: 0, free: true }],
+    });
+    const all = drawn.join(' ').replace(/\s+/g, ' ');
+    expect(all).toContain('ADMIN GENERATED');
+    expect(all).toContain('VALID FOR ENTRY - ADMIN GENERATED');
+    expect(all).not.toContain('COMPLIMENTARY');
+  });
+
+  it('keeps a COUPON pass complimentary, because no admin generated it', async () => {
+    // The distinction is the point of keying on the booking rather than on the price. A buyer
+    // earned this pass inside a real purchase by typing a code; calling it admin generated
+    // would be plainly untrue, and would lose the only record of which offer gave it away.
+    const { drawn } = captureText();
+    await buildTicketPdf({
+      ...base,
+      complimentary: false,
+      tickets: [{ categoryName: 'REGULAR', ticketNumber: 'REGULAR-064', unitPrice: 0, free: true, couponCode: 'FORPRIYA' }],
+    });
+    const all = drawn.join(' ').replace(/\s+/g, ' ');
+    expect(all).toContain('COMPLIMENTARY - FORPRIYA');
+    expect(all).not.toContain('ADMIN GENERATED');
+  });
+
+  it('leaves a SOLD pass unmarked either way', async () => {
+    const { drawn } = captureText();
+    await buildTicketPdf({ ...base, complimentary: false });
+    const all = drawn.join(' ').replace(/\s+/g, ' ');
+    expect(all).toContain('VALID FOR ENTRY');
+    expect(all).not.toContain('ADMIN GENERATED');
+    expect(all).not.toContain('COMPLIMENTARY');
+  });
+
   it('keeps the box above the footer rule, however much is written', async () => {
     // The clamp is the only thing standing between a chatty admin and a panel drawn over the
     // booking reference, so it is measured rather than trusted. Every full-width panel in the

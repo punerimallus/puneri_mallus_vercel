@@ -138,14 +138,40 @@ export async function claimCoupon(req: {
   userId: string | null;
   eventId: string;
   email?: string | null;
+  /**
+   * The ten digits of the buyer's LOGIN credential, for a personal coupon.
+   *
+   * Derived by the caller with credentialPhone() from the verified session — never from the
+   * request body, and never from `profiles.phone_number`, which the profile form lets anyone
+   * set to anyone's number. Null means the account signed in with a real address, which no
+   * personal coupon accepts.
+   */
+  phone?: string | null;
 }): Promise<Coupon> {
-  const { data, error } = await supabaseAdmin().rpc('claim_coupon', {
+  const db = supabaseAdmin();
+  const args = {
     p_code: req.code,
     p_reservation_id: req.reservationId,
     p_user_id: req.userId,
     p_event_id: req.eventId,
     p_email: req.email ?? null,
-  });
+  };
+
+  let { data, error } = await db.rpc('claim_coupon', { ...args, p_phone: req.phone ?? null });
+
+  // The six-argument form is 20261218_coupon_phone_binding.sql. Until that is applied, PostgREST
+  // cannot find a claim_coupon taking p_phone and answers PGRST202 — so retry without it rather
+  // than fail every checkout that uses any coupon at all.
+  //
+  // This narrows the binding to the application check for exactly as long as the migration is
+  // outstanding, which is the right trade: the order route has already refused a coupon that is
+  // not this buyer's before it gets here. It is NOT a fallback for a refusal — only for the one
+  // error that means "that function does not exist yet".
+  if (error && (error.code === 'PGRST202' || /could not find the function|does not exist/i.test(error.message))) {
+    console.warn('[coupon] claim_coupon has no p_phone yet — run supabase/migrations/20261218_coupon_phone_binding.sql');
+    ({ data, error } = await db.rpc('claim_coupon', args));
+  }
+
   if (error) {
     const friendly = couponError(error.message);
     if (friendly) throw friendly;
@@ -519,7 +545,8 @@ async function buildAndSendTickets(
   });
   // The email states what was actually charged (including the gateway fee) when we know it.
   const paid = payment?.totalPaidPaise ? payment.totalPaidPaise / 100 : totalAmount;
-  await sendEventTicketEmail(to, bookingId, tickets, paid, pdf, event);
+  // The same flag the PDF reads: a given pass has no receipt page and no "Total paid" line.
+  await sendEventTicketEmail(to, bookingId, tickets, paid, pdf, event, complimentary);
 }
 
 /**

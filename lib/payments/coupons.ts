@@ -14,6 +14,7 @@
 import { PaymentInputError, type CartLine } from './types';
 import { ticketNumberWidth } from './pricing';
 import { seatsLeft } from './seats';
+import { compPhone, credentialPhone } from './identity';
 
 export const COUPON_KINDS = ['DISCOUNT', 'FREE_TICKET', 'BOTH'] as const;
 export type CouponKind = (typeof COUPON_KINDS)[number];
@@ -66,6 +67,15 @@ export interface Coupon {
   active?: boolean | null;
   expires_at?: string | null;
   note?: string | null;
+  /**
+   * A PERSONAL coupon: ten digits, and only the account that signs in with that number may
+   * spend it. Null — the ordinary case — means anybody holding the code can use it.
+   *
+   * Stored as the bare ten digits, which is what compPhone() produces, so an admin typing
+   * "+91 98901 22274" and an account created as "9890122274@punerimallus.com" meet in the
+   * middle. See couponPhoneAllows for why the account's number is read from its credential.
+   */
+  phone_number?: string | null;
 }
 
 /** Just the parts of a ticket category a coupon needs to know about. */
@@ -103,6 +113,38 @@ export const givesDiscount = (c: Pick<Coupon, 'kind'> | null | undefined): boole
 
 export const givesFreeTickets = (c: Pick<Coupon, 'kind'> | null | undefined): boolean =>
   c?.kind === 'FREE_TICKET' || c?.kind === 'BOTH';
+
+/** Is this a coupon made out to one person, rather than one anybody holding the code can use? */
+export const isPersonal = (c: Pick<Coupon, 'phone_number'> | null | undefined): boolean =>
+  compPhone(c?.phone_number) !== null;
+
+/**
+ * May the account signed in on this request spend this coupon?
+ *
+ * The whole security of a personal coupon is in where the buyer's number comes from, so it is
+ * worth being plain about it: `authEmail` is the address the account SIGNED IN WITH, and a
+ * phone account's is `<ten digits>@punerimallus.com`, created only because Firebase verified an
+ * OTP on that number. It is not `profiles.phone_number`. That column is written straight from
+ * the profile form, RLS on `profiles` carries no WITH CHECK, and so a coupon checked against it
+ * could be taken by anybody willing to type somebody else's number into their own profile —
+ * which is not a hard attack, it is a form field.
+ *
+ * The consequence, and it is deliberate: an account whose credential is a REAL address — an
+ * admin, or a membership account from before phone login — can use no personal coupon at all,
+ * because an email credential proves nothing about which phone its owner holds. Buyers all sign
+ * in by phone, so this costs nothing in practice, and the refusal says what is wrong rather
+ * than pretending the code is unknown.
+ *
+ * An unbound coupon (the ordinary kind) returns true for everybody, signed in how they like.
+ */
+export function couponPhoneAllows(
+  coupon: Pick<Coupon, 'phone_number'> | null | undefined,
+  authEmail: string | null | undefined,
+): boolean {
+  const bound = compPhone(coupon?.phone_number);
+  if (!bound) return true;
+  return credentialPhone(authEmail) === bound;
+}
 
 /**
  * How much money this coupon takes off a subtotal.
@@ -293,6 +335,54 @@ export function offerSummary(coupon: Coupon, discount: number, freeLines: CartLi
 }
 
 /**
+ * The cart value a coupon is priced against, and the bundle units that go with it.
+ *
+ * Exists because this sum is computed in two places that MUST agree: quoteEventCart, which
+ * decides what is charged, and /api/coupons/preview, which decides what the buyer is promised.
+ * They did not agree. The preview left the member discount out, so a member was quoted a
+ * percentage of the full price and charged a percentage of the member price — on a ₹2,098 cart
+ * at 10% member and a 20% code, ₹419.60 promised against ₹377.64 taken, and the buyer met the
+ * difference at the gateway with nothing on screen to explain it.
+ *
+ * Two rules, and both are quoteEventCart's:
+ *
+ *   categories   the member discount comes off the unit price first. The coupon then stacks on
+ *                the reduced figure, additively rather than compounding.
+ *   bundles      never discounted. A bundle's saving IS its price, and reducing it again would
+ *                be the same mistake pointing the other way.
+ */
+export function couponBase(input: {
+  cart: Record<string, number> | null | undefined;
+  bundleCart?: Record<string, number> | null;
+  categories: readonly { id: string | number; price: number | string }[];
+  bundles?: readonly { id: string | number; price: number | string }[] | null;
+  /** The event's member percentage, already decided to apply. Zero for a non-member. */
+  memberDiscountPercent?: number | null;
+}): { subtotal: number; bundleUnits: number } {
+  const off = Math.max(0, Math.min(100, Number(input.memberDiscountPercent) || 0));
+
+  let subtotal = 0;
+  for (const [categoryId, rawQty] of Object.entries(input.cart || {})) {
+    const qty = Number(rawQty);
+    const cat = (input.categories || []).find((c) => String(c.id) === categoryId);
+    if (!cat || !(qty > 0)) continue;
+    const price = Number(cat.price) || 0;
+    subtotal += (price - (price * off) / 100) * qty;
+  }
+
+  let bundleUnits = 0;
+  for (const [bundleId, rawUnits] of Object.entries(input.bundleCart || {})) {
+    const units = Number(rawUnits);
+    const bundle = (input.bundles || []).find((b) => String(b.id) === bundleId);
+    if (!bundle || !(units > 0)) continue;
+    subtotal += (Number(bundle.price) || 0) * units;
+    bundleUnits += units;
+  }
+
+  return { subtotal, bundleUnits };
+}
+
+/**
  * What a coupon is worth against a particular cart.
  *
  * `subtotal` is after the member discount and before loyalty points, which is the same base
@@ -336,6 +426,8 @@ export interface CleanCoupon {
   active: boolean;
   expiresAt: string | null;
   note: string | null;
+  /** Ten digits for a personal coupon, null for one anybody may use. */
+  phoneNumber: string | null;
 }
 
 /**
@@ -444,6 +536,20 @@ export function checkCouponInput(
     expiresAt = when.toISOString();
   }
 
+  // A personal coupon. Blank is the ordinary case and means anybody may use it, so only a
+  // number that was actually TYPED is checked — otherwise every ordinary coupon would be
+  // refused for not being a mobile.
+  let phoneNumber: string | null = null;
+  const typedPhone = String(input.phoneNumber ?? '').trim();
+  if (typedPhone) {
+    phoneNumber = compPhone(typedPhone);
+    if (!phoneNumber) {
+      throw new PaymentInputError(
+        'That is not an Indian mobile number. Enter the 10 digits the guest signs in with, or leave it blank so anyone can use the code.',
+      );
+    }
+  }
+
   return {
     code,
     eventId: String(input.eventId ?? '').trim() || null,
@@ -458,6 +564,7 @@ export function checkCouponInput(
     active: input.active !== false,
     expiresAt,
     note: String(input.note ?? '').replace(/\s+/g, ' ').trim().slice(0, MAX_NOTE_LENGTH) || null,
+    phoneNumber,
   };
 }
 
@@ -477,6 +584,18 @@ export function couponError(message: string): PaymentInputError | null {
   }
   if (/COUPON_EXHAUSTED/.test(message)) {
     return new PaymentInputError('That coupon has been fully used up.', 409);
+  }
+  if (/COUPON_NOT_YOURS/.test(message)) {
+    // Deliberately says the code is real and belongs to someone else, rather than "unknown".
+    //
+    // The person who sees this is almost always its rightful owner signed into the wrong
+    // account — they were sent the code on the very number it is bound to. "Not recognised"
+    // would send them hunting for a typo that is not there; this tells them the one thing that
+    // actually fixes it. It gives nothing away either: they already hold the code.
+    return new PaymentInputError(
+      'That coupon was issued to a different phone number. Sign in with the number it was sent to and try again.',
+      403,
+    );
   }
   const mine = /COUPON_ALREADY_USED:(\d+)/.exec(message);
   if (mine) {

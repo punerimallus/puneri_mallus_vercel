@@ -512,6 +512,8 @@ export interface EmailedPass {
   /** The seats a group pass stands for, so the buyer can see all five they paid for. */
   groupSeats?: string[];
   free?: boolean;
+  /** The code that gave this pass away, when a coupon did. Absent on an admin grant. */
+  couponCode?: string | null;
 }
 
 /**
@@ -527,8 +529,29 @@ export const passAdmits = (t: EmailedPass): number => {
   return Number.isFinite(n) && n > 1 ? n : 1;
 };
 
-/** The "Your access" block: one entry per pass, saying what each one is worth at the door. */
-export function passLinesHtml(tickets: EmailedPass[]): string {
+/**
+ * What a free pass is called in writing.
+ *
+ * Two quite different things arrive here wearing the same `free` flag, and calling them the
+ * same thing was misleading in opposite directions:
+ *
+ *   an admin grant   nobody bought it and nobody typed a code - the box office made it. That
+ *                    is what "admin generated" says, and it is the wording the gate, the guest
+ *                    and anyone they forward the pass to can all act on.
+ *   a coupon's gift  the buyer earned it by typing a code during a real purchase. Calling that
+ *                    "admin generated" would be plainly untrue, so it keeps its own wording
+ *                    and names the code that produced it.
+ */
+export const freePassLabel = (adminGenerated: boolean | undefined, couponCode?: string | null): string =>
+  adminGenerated ? 'admin generated' : couponCode ? `complimentary - ${couponCode}` : 'complimentary';
+
+/**
+ * The "Your access" block: one entry per pass, saying what each one is worth at the door.
+ *
+ * `adminGenerated` is the BOOKING's status, not the pass's, for the same reason the PDF reads
+ * it from `ticket_bookings.source`: a pass can cost nothing and still belong to a real sale.
+ */
+export function passLinesHtml(tickets: EmailedPass[], adminGenerated = false): string {
   return tickets
     .map((t) => {
       const admits = passAdmits(t);
@@ -542,7 +565,7 @@ export function passLinesHtml(tickets: EmailedPass[]): string {
                         ? `<p style="margin: 2px 0 0; color: #6b7280; font-size: 12px;">Seats ${esc(seatRangeLabel(t.groupSeats)!)}</p>`
                         : '')
                     : t.free
-                      ? `<p style="margin: 4px 0 0; color: #15803d; font-size: 12px; font-weight: 600;">${esc(t.ticketNumber)} — complimentary</p>`
+                      ? `<p style="margin: 4px 0 0; color: #15803d; font-size: 12px; font-weight: 600;">${esc(t.ticketNumber)} — ${esc(freePassLabel(adminGenerated, t.couponCode))}</p>`
                       : ''}
                 </div>
               `;
@@ -560,7 +583,19 @@ export function passSummaryLine(tickets: EmailedPass[]): string {
     .join(', ');
 }
 
-export async function sendEventTicketEmail(to: string, bookingId: string, tickets: EmailedPass[], totalAmount: number, pdfBase64: string, eventData: { title?: string; location?: string } | null) {
+/**
+ * The passes email.
+ *
+ * `adminGenerated` marks a booking that was GIVEN, not sold — `ticket_bookings.source` is COMP.
+ * It takes the money out of the email entirely, for the same reason the PDF drops its receipt
+ * page: nothing was charged, so a "Total paid ₹0" line is a bill for nothing handed to a guest,
+ * and it reads either as a mistake or as a hint that they were supposed to pay something.
+ *
+ * Read from the booking's source rather than from the total being zero, because a hundred-per-
+ * cent coupon is a real purchase that reaches zero: it has an order id and a gateway record,
+ * and "Total paid ₹0" is the honest and useful thing to print on that one.
+ */
+export async function sendEventTicketEmail(to: string, bookingId: string, tickets: EmailedPass[], totalAmount: number, pdfBase64: string, eventData: { title?: string; location?: string } | null, adminGenerated = false) {
   const ticketNumbers = passSummaryLine(tickets);
   const people = tickets.reduce((n, t) => n + passAdmits(t), 0);
 
@@ -574,7 +609,7 @@ export async function sendEventTicketEmail(to: string, bookingId: string, ticket
       from: FROM,
       to: to,
       subject: `Your passes are confirmed — ${eventData?.title || 'Puneri Mallus'}`,
-      text: `Your passes are ready! Booking ID: ${bookingId.split('-')[0].toUpperCase()}. ${tickets.length === people ? `${people} ${people === 1 ? 'person' : 'people'}` : `${tickets.length} ${tickets.length === 1 ? 'pass' : 'passes'} admitting ${people} people`}: ${ticketNumbers}. Total paid: ₹${inr(totalAmount)}. Please open the attached PDF to view and scan your passes. You can also see your tickets anytime in your profile: ${profileUrl}`,
+      text: `Your passes are ready! Booking ID: ${bookingId.split('-')[0].toUpperCase()}. ${tickets.length === people ? `${people} ${people === 1 ? 'person' : 'people'}` : `${tickets.length} ${tickets.length === 1 ? 'pass' : 'passes'} admitting ${people} people`}: ${ticketNumbers}. ${adminGenerated ? '' : `Total paid: ₹${inr(totalAmount)}. `}Please open the attached PDF to view and scan your passes. You can also see your tickets anytime in your profile: ${profileUrl}`,
       html: `
         <div style="font-family: 'Segoe UI', Helvetica, Arial, sans-serif; background-color: #f4f5f9; padding: 40px 20px; color: #111827;">
           <div style="max-width: 600px; margin: 0 auto; background-color: #ffffff; border-radius: 16px; overflow: hidden; box-shadow: 0 4px 16px rgba(0,0,0,0.06);">
@@ -585,7 +620,7 @@ export async function sendEventTicketEmail(to: string, bookingId: string, ticket
             </div>
             <div style="margin: 20px; background-color: #f9fafb; border-radius: 14px; padding: 22px; border: 1px solid #e5e7eb;">
               <h3 style="margin: 0 0 14px; font-size: 15px; color: #111827; font-weight: 600;">Your access</h3>
-              ${passLinesHtml(tickets)}
+              ${passLinesHtml(tickets, adminGenerated)}
               <div style="margin-top: 20px; padding-top: 16px; border-top: 1px dashed #e5e7eb;">
                 <p style="margin: 0; color: #6b7280; font-size: 11px; letter-spacing: 0.5px;">Pass identifiers</p>
                 <p style="margin: 5px 0 0; color: #111827; font-size: 16px; font-weight: 600;">${ticketNumbers}</p>
@@ -596,12 +631,12 @@ export async function sendEventTicketEmail(to: string, bookingId: string, ticket
                 Add to Google Calendar
               </a>
             </div>
-            <table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 16px; border-top: 1px solid #f0f0f0; padding-top: 16px;">
+            ${adminGenerated ? '' : `<table width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-top: 16px; border-top: 1px solid #f0f0f0; padding-top: 16px;">
               <tr>
                 <td align="left" style="color: #6b7280; font-size: 13px; font-weight: 600; padding-left: 20px;">Total paid</td>
                 <td align="right" style="color: #111827; font-size: 17px; font-weight: 700; padding-right: 20px;">₹${inr(totalAmount)}</td>
               </tr>
-            </table>
+            </table>`}
             <div style="text-align: center; padding: 16px; background-color: #f9fafb; margin-top: 16px;">
               <p style="margin: 0; color: #4b5563; font-size: 12px;">Open the attached PDF to view your passes</p>
               <p style="margin: 8px 0 0; color: #4b5563; font-size: 12px;">You can also see your tickets anytime in your <a href="${profileUrl}" style="color: #dc2626; text-decoration: none; font-weight: 600;">profile</a>.</p>

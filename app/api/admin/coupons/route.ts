@@ -100,12 +100,22 @@ export async function POST(req: Request) {
       active: clean.active,
       expires_at: clean.expiresAt,
       note: clean.note,
+      phone_number: clean.phoneNumber,
       created_by: who.email,
     }).select('*').single();
 
     if (error) {
       if (/duplicate key|unique/i.test(error.message)) {
         throw new PaymentInputError(`The code ${clean.code} is already in use. Pick another.`, 409);
+      }
+      // Checked before the general one below, which would otherwise match this message too and
+      // send the admin to the wrong migration — the coupon table is plainly there, since every
+      // other column in this insert was accepted.
+      if (/phone_number/i.test(error.message)) {
+        throw new PaymentInputError(
+          'Personal coupons need a one-time database update first. Run supabase/migrations/20261218_coupon_phone_binding.sql, then try again.',
+          409,
+        );
       }
       if (/coupons|does not exist/i.test(error.message)) {
         throw new PaymentInputError(
@@ -160,6 +170,7 @@ export async function PATCH(req: Request) {
       maxUses: existing.max_uses,
       perAccountUses: existing.per_account_uses,
       expiresAt: existing.expires_at,
+      phoneNumber: existing.phone_number,
       ...body,
     }, (categories || []) as { id: string; name: string; comp_only?: boolean }[]);
 
@@ -185,6 +196,7 @@ export async function PATCH(req: Request) {
       active: clean.active,
       expires_at: clean.expiresAt,
       note: clean.note,
+      phone_number: clean.phoneNumber,
       updated_at: new Date().toISOString(),
     }).eq('id', id).select('*').maybeSingle();
     if (error) throw new Error(error.message);

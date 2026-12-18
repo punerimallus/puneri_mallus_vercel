@@ -11,7 +11,7 @@
 
 import { describe, expect, it } from 'vitest';
 import { quoteEventCart, grossUpToPaise, type TicketCategory, type TicketBundle } from '@/lib/payments/pricing';
-import { applyCoupon, type Coupon, type CouponCategory } from '@/lib/payments/coupons';
+import { applyCoupon, couponBase, type Coupon, type CouponCategory } from '@/lib/payments/coupons';
 import { seatsLeft } from '@/lib/payments/seats';
 
 const REG = 'reg';
@@ -122,6 +122,76 @@ const SCENARIOS: [string, Scenario][] = [
     loyaltyBalance: 500, applyPoints: true,
   }],
 ];
+
+/**
+ * What /api/coupons/preview prices a coupon against — through the REAL function it calls.
+ *
+ * Imported rather than copied, unlike the page formula above, and the difference matters. The
+ * page cannot be imported into a test, so its copy can only pin the intent. The preview's base
+ * is a pure function, so this exercises the code that actually runs: change couponBase and this
+ * fails, which is the only kind of guard worth having on a figure a buyer is shown.
+ *
+ * It got this wrong once. The member discount was not applied, so a member was quoted a
+ * percentage of the FULL price and charged a percentage of the MEMBER price: on a ₹2,098 cart
+ * at 10% member and a 20% code, ₹419.60 promised against ₹377.64 taken, and the buyer met the
+ * difference at the gateway with nothing on screen to explain it. Both ends were individually
+ * defensible, which is why it survived — the only way to catch it is to put them side by side.
+ */
+function whatThePreviewPrices(s: Scenario) {
+  const { subtotal, bundleUnits } = couponBase({
+    cart: s.cart,
+    bundleCart: s.bundleCart,
+    categories,
+    bundles: [groupOf8],
+    memberDiscountPercent: s.isMember ? (s.memberDiscountPercent || 0) : 0,
+  });
+
+  const offer = s.coupon
+    ? applyCoupon(s.coupon, subtotal, categories as CouponCategory[], (c) => seatsLeft(c), bundleUnits)
+    : null;
+  return { subtotal, discount: offer?.discount ?? 0 };
+}
+
+describe('the saving the cart promises is the saving that is taken', () => {
+  it.each(SCENARIOS)('%s', (_name, scenario) => {
+    const previewed = whatThePreviewPrices(scenario);
+    const charged = whatTheServerCharges(scenario);
+    // The base the coupon is priced on has to be the base it is applied to.
+    expect(previewed.subtotal).toBe(charged.subtotal);
+    expect(previewed.discount).toBe(charged.couponOff);
+  });
+
+  it('does not quietly over-promise to a MEMBER using a percentage code', () => {
+    // The exact shape of the bug, pinned on its own so a regression names itself rather than
+    // showing up as one row of a parametrised table.
+    const member: Scenario = {
+      cart: { [REG]: 2 }, bundleCart: {},
+      isMember: true, memberDiscountPercent: 10,
+      coupon: coupon({ discount_type: 'PERCENT', discount_value: 20 }),
+    };
+    const previewed = whatThePreviewPrices(member);
+    const charged = whatTheServerCharges(member);
+
+    // 2 x 1049 = 2098, less 10% member = 1888.20, less 20% = 377.64 off.
+    expect(previewed.subtotal).toBeCloseTo(1888.2, 2);
+    expect(previewed.discount).toBeCloseTo(377.64, 2);
+    expect(previewed.discount).toBe(charged.couponOff);
+    // The number the old code produced — 20% of the undiscounted 2098 — must never come back.
+    expect(previewed.discount).not.toBeCloseTo(419.6, 2);
+  });
+
+  it('prices a coupon on a bundle at the full bundle price, member or not', () => {
+    // Bundles carry their saving in the price. Member-discounting them here would under-charge
+    // in the other direction, so the two formulas are checked to agree on that too.
+    const s: Scenario = {
+      cart: {}, bundleCart: { b8: 1 },
+      isMember: true, memberDiscountPercent: 10,
+      coupon: coupon(),
+    };
+    expect(whatThePreviewPrices(s).subtotal).toBe(7000);
+    expect(whatThePreviewPrices(s).subtotal).toBe(whatTheServerCharges(s).subtotal);
+  });
+});
 
 describe('the cart shows what the card is charged', () => {
   it.each(SCENARIOS)('%s', (_name, scenario) => {

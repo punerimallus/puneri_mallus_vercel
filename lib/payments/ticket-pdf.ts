@@ -149,6 +149,27 @@ const wrap = (doc: Doc, text: string, width: number, maxLines: number): string[]
   return cut;
 };
 
+/**
+ * The green mark printed on a pass nobody paid for.
+ *
+ * Two different things reach it wearing the same `free` flag, and one word for both was wrong
+ * in opposite directions:
+ *
+ *   an admin grant   the box office made this pass; nobody bought it and nobody typed a code.
+ *                    "ADMIN GENERATED" is what the gate, the guest and anyone they forward it
+ *                    to can all act on, and it is the wording the box office asked for.
+ *   a coupon's gift  the buyer earned it inside a real purchase by typing a code. Calling that
+ *                    admin generated would be untrue, so it keeps its own mark and names the
+ *                    code, which is also the only way to tell later which offer gave it away.
+ *
+ * Keyed on the BOOKING, not the pass, because that is where the difference actually lives:
+ * `ticket_bookings.source` says COMP or SALE, and a pass costing nothing says neither.
+ */
+export function freePassMark(adminGenerated: boolean | undefined, couponCode?: string | null): string {
+  if (adminGenerated) return 'ADMIN GENERATED';
+  return couponCode ? `COMPLIMENTARY - ${couponCode}` : 'COMPLIMENTARY';
+}
+
 /** Builds the e-ticket PDF: one page per pass, then a payment summary, then the terms. */
 export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
   const { bookingId, purchaserEmail, event, tickets, pointsApplied, logoBase64, baseUrl, payment, signTicket, complimentary } = input;
@@ -182,11 +203,11 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
     doc.setTextColor(255, 255, 255);
     doc.text(category, M + 4.5, 56.2); // left-aligned: centred text drifts with letter-spacing
 
-    // A pass given by a coupon says so, in green, beside its category. It is an ordinary pass
-    // and scans like one, but the gate, the buyer and anyone they hand it to should all be able
-    // to see at a glance that nothing was paid for this seat — and under which code.
+    // A pass nobody paid for says so, in green, beside its category. It is an ordinary pass and
+    // scans like one, but the gate, the buyer and anyone they hand it to should all be able to
+    // see at a glance that nothing was paid for this seat — and where it came from.
     if (ticket.free) {
-      const gift = pdfSafe(ticket.couponCode ? `COMPLIMENTARY - ${ticket.couponCode}` : 'COMPLIMENTARY').toUpperCase();
+      const gift = pdfSafe(freePassMark(complimentary, ticket.couponCode)).toUpperCase();
       const giftW = spacedWidth(doc, gift, 0.6) + 10;
       doc.setFillColor(...GREEN);
       doc.roundedRect(M + chipW + 3, 51, giftW, 7.5, 3.75, 3.75, 'F');
@@ -288,7 +309,7 @@ export async function buildTicketPdf(input: TicketPdfInput): Promise<jsPDF> {
         : partial
           ? { text: `${ticket.admitted} OF ${groupSizeOf(ticket.groupSize)} ADMITTED`, color: AMBER }
           : ticket.free
-            ? { text: 'VALID FOR ENTRY - COMPLIMENTARY', color: GREEN }
+            ? { text: `VALID FOR ENTRY - ${complimentary ? 'ADMIN GENERATED' : 'COMPLIMENTARY'}`, color: GREEN }
             : { text: 'VALID FOR ENTRY', color: GREEN };
     doc.setFont('helvetica', 'bold');
     doc.setFontSize(7.5);
